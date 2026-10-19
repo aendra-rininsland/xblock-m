@@ -331,6 +331,67 @@ def build_app(db_path: str, images_root: Path, thumbs: Path):
         db.commit()
         return {"batch_id": batch_id, "undone": cur.rowcount}
 
+    # --- relabel pass ------------------------------------------------------
+    # Grids can only say "the proposal is wrong", never what the right answer
+    # is. Items marked in a grid proposing nothing land here as 'defer', and
+    # this is the only place a label can be ADDED rather than removed -- so it
+    # is also the only path that makes the sync's create side non-empty.
+
+    @app.get("/api/relabel/queue")
+    async def relabel_queue(size: int = 50):
+        rows = db.execute("""
+            SELECT d.cid, d.proposed, d.score, i.bucket, o.vals
+              FROM sorter_decisions d
+              JOIN images i ON i.cid = d.cid
+              LEFT JOIN ozone_labels o ON o.cid = d.cid
+             WHERE d.action = 'defer'
+             ORDER BY d.decided_at
+             LIMIT ?""", (size,)).fetchall()
+        return {"classes": PLATFORMS,
+                "items": [{"cid": r["cid"],
+                           "bucket": r["bucket"],
+                           "score": r["score"],
+                           "applied": json.loads(r["vals"] or "[]")}
+                          for r in rows],
+                "remaining": db.execute(
+                    "SELECT COUNT(*) FROM sorter_decisions "
+                    "WHERE action = 'defer'").fetchone()[0]}
+
+    @app.post("/api/relabel/commit")
+    async def relabel_commit(payload: dict):
+        cid = payload.get("cid")
+        labels = [c for c in (payload.get("labels") or []) if c in PLATFORMS]
+        batch_id = payload.get("batch_id") or uuid.uuid4().hex[:12]
+        if not cid:
+            raise HTTPException(400, "cid required")
+        now = datetime.now(timezone.utc).isoformat()
+        try:
+            db.execute(
+                "UPDATE sorter_decisions SET decided = ?, action = 'relabel', "
+                "batch_id = ?, decided_at = ? WHERE cid = ?",
+                (json.dumps(sorted(labels)), batch_id, now, cid))
+            db.commit()
+        except Exception as e:
+            db.rollback()
+            raise HTTPException(500, f"relabel failed: {e}")
+        return {"cid": cid, "labels": sorted(labels), "batch_id": batch_id}
+
+    @app.post("/api/relabel/undo")
+    async def relabel_undo(payload: dict):
+        """Back to 'defer', not deleted -- the grid decision that produced it
+        is still valid and should not have to be made again."""
+        cid = payload.get("cid")
+        if not cid:
+            raise HTTPException(400, "cid required")
+        db.execute("UPDATE sorter_decisions SET decided = '[]', "
+                   "action = 'defer' WHERE cid = ?", (cid,))
+        db.commit()
+        return {"cid": cid, "restored": "defer"}
+
+    @app.get("/relabel")
+    async def relabel_page():
+        return HTMLResponse(RELABEL_HTML)
+
     @app.get("/api/stats")
     async def stats():
         row = db.execute("""
@@ -654,6 +715,172 @@ $('#zoom').oncontextmenu = e => { e.preventDefault(); closeZoom(); };
 $('#zoom').onclick = e => { if (e.target.id === 'zoom') closeZoom(); };
 
 (async () => { await loadBuckets(); await loadGroups(); await loadBatch(); })();
+</script>
+</body>
+</html>
+"""
+
+
+RELABEL_HTML = r"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>xblock relabel</title>
+<style>
+  :root { --bg:#11131a; --panel:#1a1d27; --line:#2c3040; --fg:#e8eaf0;
+          --dim:#9aa0b4; --ok:#3ddc84; --bad:#ff5a5a; --accent:#7aa2ff; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); height:100vh;
+         display:flex; flex-direction:column;
+         font:14px/1.4 ui-sans-serif, system-ui, -apple-system, sans-serif; }
+  header { background:var(--panel); border-bottom:1px solid var(--line);
+           padding:10px 14px; display:flex; gap:14px; align-items:center; }
+  h1 { font-size:15px; margin:0; font-weight:650; }
+  a { color:var(--accent); }
+  .pill { background:#232735; border:1px solid var(--line); border-radius:999px;
+          padding:3px 10px; color:var(--dim); font-variant-numeric:tabular-nums; }
+  .pill b { color:var(--fg); }
+  main { flex:1; display:grid; grid-template-columns:1fr 290px; min-height:0; }
+  #stage { display:grid; place-items:center; padding:12px; min-height:0; }
+  #stage img { max-width:100%; max-height:100%; object-fit:contain;
+               border-radius:8px; }
+  aside { border-left:1px solid var(--line); padding:12px; overflow:auto; }
+  .lab { display:flex; align-items:center; gap:8px; padding:6px 8px;
+         border:1px solid var(--line); border-radius:8px; margin-bottom:5px;
+         cursor:pointer; }
+  .lab.on { border-color:var(--ok); background:#3ddc8422; }
+  .lab kbd { background:#2b3040; border:1px solid var(--line);
+             border-bottom-width:2px; border-radius:5px; padding:0 6px; }
+  .note { color:var(--dim); margin:10px 0 6px; }
+  .cur { color:var(--bad); font-weight:600; }
+  footer { background:var(--panel); border-top:1px solid var(--line);
+           padding:8px 14px; color:var(--dim); display:flex; gap:14px;
+           flex-wrap:wrap; }
+  kbd { background:#2b3040; border:1px solid var(--line); border-bottom-width:2px;
+        border-radius:5px; padding:1px 6px; color:var(--fg); font-size:12px; }
+  #msg { color:var(--ok); }
+  #done { padding:40px; color:var(--dim); }
+</style>
+</head>
+<body>
+<header>
+  <h1>xblock relabel</h1>
+  <span class="pill">left <b id="left">0</b></span>
+  <span class="pill" id="bucket">—</span>
+  <span id="msg"></span>
+  <a href="/">back to grids</a>
+</header>
+
+<main>
+  <div id="stage"><img id="img" alt=""></div>
+  <aside>
+    <div class="note">Ozone currently has</div>
+    <div id="applied" class="cur">—</div>
+    <div class="note">set the correct labels</div>
+    <div id="labels"></div>
+  </aside>
+</main>
+<div id="done" hidden>Nothing deferred. <a href="/">Back to the grids.</a></div>
+
+<footer>
+  <span><kbd>1</kbd>–<kbd>9</kbd><kbd>0</kbd><kbd>-</kbd> toggle label</span>
+  <span><kbd>Enter</kbd> save &amp; next</span>
+  <span><kbd>X</kbd> no platform</span>
+  <span><kbd>S</kbd> skip</span>
+  <span><kbd>Z</kbd> undo last</span>
+</footer>
+
+<script>
+const $ = s => document.querySelector(s);
+// Digits rather than mnemonics: 11 classes have too many first-letter
+// collisions (threads/truthsocial/tumblr) to be safe at speed.
+const KEYS = ['1','2','3','4','5','6','7','8','9','0','-'];
+let st = { items: [], i: 0, chosen: new Set(), classes: [], last: null };
+
+function say(t, bad) {
+  const m = $('#msg'); m.textContent = t;
+  m.style.color = bad ? 'var(--bad)' : 'var(--ok)';
+  clearTimeout(say._t); say._t = setTimeout(() => m.textContent = '', 2500);
+}
+
+async function load() {
+  const r = await fetch('/api/relabel/queue?size=50').then(r => r.json());
+  st.items = r.items; st.classes = r.classes; st.i = 0;
+  $('#left').textContent = r.remaining;
+  if (!r.items.length) { $('#done').hidden = false; document.querySelector('main').hidden = true; return; }
+  paintLabels(); show();
+}
+
+function paintLabels() {
+  const box = $('#labels'); box.innerHTML = '';
+  st.classes.forEach((c, i) => {
+    const d = document.createElement('div');
+    d.className = 'lab'; d.dataset.cls = c;
+    d.innerHTML = `<kbd>${KEYS[i] ?? '·'}</kbd><span>${c}</span>`;
+    d.onclick = () => toggle(c);
+    box.appendChild(d);
+  });
+}
+
+function show() {
+  const it = st.items[st.i];
+  if (!it) { load(); return; }
+  st.chosen = new Set();
+  $('#img').src = `/image/${it.cid}`;
+  $('#applied').textContent = it.applied.length ? it.applied.join(', ') : '(none)';
+  $('#bucket').textContent = it.bucket;
+  paintChosen();
+}
+
+function paintChosen() {
+  document.querySelectorAll('.lab').forEach(d =>
+    d.classList.toggle('on', st.chosen.has(d.dataset.cls)));
+}
+
+function toggle(c) {
+  // Multi-label on purpose: the classifier head is sigmoid, and a screenshot
+  // genuinely can be two platforms (a tweet quoted inside a Bluesky post).
+  st.chosen.has(c) ? st.chosen.delete(c) : st.chosen.add(c);
+  paintChosen();
+}
+
+async function save() {
+  const it = st.items[st.i]; if (!it) return;
+  const r = await fetch('/api/relabel/commit', { method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({ cid: it.cid, labels: [...st.chosen] })
+    }).then(r => r.json());
+  st.last = it.cid;
+  say([...st.chosen].join(', ') || 'no platform');
+  st.i++;
+  $('#left').textContent = Math.max(0, (+$('#left').textContent) - 1);
+  show();
+}
+
+async function undo() {
+  if (!st.last) { say('nothing to undo', true); return; }
+  await fetch('/api/relabel/undo', { method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({ cid: st.last }) });
+  say('restored to deferred');
+  st.last = null;
+  st.i = Math.max(0, st.i - 1);
+  $('#left').textContent = (+$('#left').textContent) + 1;
+  show();
+}
+
+addEventListener('keydown', e => {
+  const k = e.key.toLowerCase();
+  const idx = KEYS.indexOf(e.key);
+  if (idx >= 0 && st.classes[idx]) { e.preventDefault(); toggle(st.classes[idx]); }
+  else if (e.key === 'Enter') { e.preventDefault(); save(); }
+  else if (k === 'x') { st.chosen = new Set(); paintChosen(); save(); }
+  else if (k === 's') { st.i++; show(); }
+  else if (k === 'z') { undo(); }
+});
+
+load();
 </script>
 </body>
 </html>
