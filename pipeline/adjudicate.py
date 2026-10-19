@@ -577,6 +577,161 @@ def _extract_json(text: str) -> dict:
     raise ValueError(f"unterminated JSON in reply: {text[:160]!r}")
 
 
+class ClefBackend:
+    """Cloudflare Workers AI `clef`: probabilities instead of self-report.
+
+    Every model tried so far failed the policy gate the same way -- asked to
+    write its own confidence as a float, it emitted two or three distinct
+    values uncorrelated with correctness, and for the dense 12B the gate came
+    out inverted. Self-consistency sampling carried real signal but topped out
+    around 82% precision at 39% coverage for 5x the inference.
+
+    Clef is built differently. It answers structured questions over a closed
+    option set and returns a probability per option, so the number comes from
+    the model's distribution rather than from asking it to introspect. Whether
+    those probabilities are CALIBRATED is exactly what calibrate_adjudicator.py
+    measures, and the docs do not claim it -- so this is a hypothesis to test,
+    not a fix.
+
+    One `noul` (yes/no) question per platform rather than a single `choice`:
+
+      * `choice` picks one option, but the classifier head is sigmoid and a
+        screenshot can genuinely be two platforms.
+      * 1-64 questions are allowed per request, images are billed once, and
+        output tokens are free -- so eleven questions cost the same as one.
+
+    The result is eleven independent probabilities: the same shape the swin
+    head produces, from a 27B vision model, for roughly $0.00026 an image.
+    """
+
+    ENDPOINT = ("https://api.cloudflare.com/client/v4/accounts/"
+                "{account}/ai/run/@cf/cloudflare/{model}")
+
+    # What each platform looks like, so the question is answerable from the
+    # image alone rather than from the label's name.
+    HINTS = {
+        "twitter": "X/Twitter: @handle under a display name, blue or grey check, "
+                   "reply/retweet/like row, 'Views' in the footer",
+        "bluesky": "Bluesky: handle ending in .bsky.social or a domain, butterfly "
+                   "motif, reply/repost/like row",
+        "threads": "Threads: '@' handle with an Instagram-style avatar, no retweet "
+                   "icon, Meta styling",
+        "discord": "Discord: dark chat channel, usernames in colour at the left of "
+                   "each message, server/channel list",
+        "facebook": "Facebook: Like/Comment/Share bar, blue chrome, 'See more'",
+        "instagram": "Instagram: square or portrait media, heart/comment/send row, "
+                     "'Liked by'",
+        "reddit": "Reddit: r/subreddit header, up and down vote arrows, comment "
+                  "count, 'Posted by u/'",
+        "truthsocial": "Truth Social: purple accents, 'ReTruth', Trump-era styling",
+        "tumblr": "Tumblr: reblog chain, square avatar, notes count",
+        "fediverse": "Mastodon or other fediverse: @user@instance.tld handle, boost "
+                     "icon, globe/visibility marker",
+        "ngl": "NGL: anonymous question card, bold gradient background, "
+               "'send me anonymous messages'",
+    }
+
+    def __init__(self, model: str = "clef"):
+        import requests
+        self.model = model or "clef"
+        self.session = requests.Session()
+        self.account = os.getenv("CLOUDFLARE_ACCOUNT_ID", "")
+        self.key = os.getenv("CLOUDFLARE_API_TOKEN", "")
+        if not self.account or not self.key:
+            raise ValueError("set CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN "
+                             "(processor/.env is loaded automatically)")
+        # A label fires at or above this probability. Starts at 0.5 and is
+        # meant to be tuned the way the classifier's per-class thresholds were,
+        # once calibration says whether the numbers mean anything.
+        self.threshold = float(os.getenv("CLEF_THRESHOLD", "0.5"))
+        self.debug = os.getenv("CLEF_DEBUG", "") == "1"
+
+    def _questions(self) -> dict:
+        return {
+            name: {
+                "type": "noul",
+                "instructions": f"Is this image a screenshot taken from {name}? "
+                                f"{hint}. Answer about the app the screenshot "
+                                f"was taken IN, not about what it depicts.",
+            }
+            for name, hint in self.HINTS.items()
+        }
+
+    @staticmethod
+    def _probability(answer) -> float | None:
+        """Pull a probability out of an answer without assuming one shape.
+
+        The published docs do not show the output schema, so accept the
+        plausible encodings rather than guessing one and failing opaquely.
+        """
+        if isinstance(answer, (int, float)):
+            return float(answer)
+        if not isinstance(answer, dict):
+            return None
+        # The live shape is {"type": "noul", "noul": 0.0281}: the value is
+        # keyed by the question TYPE, so a score question would use "score".
+        kind = answer.get("type")
+        if isinstance(kind, str) and isinstance(answer.get(kind), (int, float)):
+            return float(answer[kind])
+        for key in ("probability", "p", "score", "value", "confidence"):
+            v = answer.get(key)
+            if isinstance(v, (int, float)):
+                return float(v)
+        probs = answer.get("probabilities")
+        if isinstance(probs, dict):
+            for key in ("yes", "true", "True", "Yes"):
+                if isinstance(probs.get(key), (int, float)):
+                    return float(probs[key])
+        return None
+
+    def judge(self, path: Path, user_text: str) -> Judgement:
+        raw = path.read_bytes()
+        # A bare base64 string is rejected with 422 "image must be an embedded
+        # base64 data URI". The media type is read from magic bytes rather than
+        # the filename, because triage writes every image as .jpg regardless of
+        # what it actually is.
+        data_uri = (f"data:{_media_type(raw, path)};base64,"
+                    f"{base64.standard_b64encode(raw).decode('utf-8')}")
+        body = {
+            "model": self.model,
+            "images": [data_uri],
+            "state": user_text,
+            "questions": self._questions(),
+        }
+        resp = self.session.post(
+            self.ENDPOINT.format(account=self.account, model=self.model),
+            json=body, timeout=180,
+            headers={"Authorization": f"Bearer {self.key}",
+                     "Content-Type": "application/json"})
+        if resp.status_code != 200:
+            raise ValueError(f"clef {resp.status_code}: {resp.text[:240]}")
+
+        data = resp.json()
+        if self.debug:
+            print(json.dumps(data)[:1200])
+        # Workers AI wraps everything in {result: ..., success: ...}.
+        answers = ((data.get("result") or data).get("answers")
+                   or (data.get("result") or {}))
+        if not isinstance(answers, dict):
+            raise ValueError(f"clef: no answers in reply: {str(data)[:200]}")
+
+        scored: dict[str, float] = {}
+        for name in self.HINTS:
+            p = self._probability(answers.get(name))
+            if p is not None:
+                scored[name] = p
+        if not scored:
+            raise ValueError(f"clef: no probabilities parsed from "
+                             f"{str(answers)[:240]}")
+
+        calls = [PlatformCall(platform=n, confidence=min(max(p, 0.0), 1.0),
+                              evidence=f"clef p={p:.3f}")
+                 for n, p in sorted(scored.items(), key=lambda kv: -kv[1])
+                 if p >= self.threshold]
+        nature = "platform-screenshot" if calls else "other-screenshot"
+        return Judgement(platforms=calls, nature=nature)
+
+
 def get_backend(spec: str | None = None):
     """Build a backend from "<kind>:<model>"."""
     spec = spec or BACKEND
@@ -587,6 +742,8 @@ def get_backend(spec: str | None = None):
         return OllamaBackend(model or "qwen2.5vl:3b")
     if kind == "cocore":
         return CoCoreBackend(model or "mlx-community/gemma-4-26B-A4B-it-4bit")
+    if kind == "clef":
+        return ClefBackend(model or "clef")
     raise ValueError(f"unknown adjudicator backend: {spec!r}")
 
 
