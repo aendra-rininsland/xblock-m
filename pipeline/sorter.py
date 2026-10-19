@@ -1,0 +1,495 @@
+#!/usr/bin/env python3
+"""Bulk label review: homogeneous grids, one keystroke per screen.
+
+Built on two measured facts rather than on hope:
+
+  * The classifier has a calibrated operating point -- threshold-tuned per
+    class to ~0.94-0.95 precision -- and scored 99.7% on held-out negatives.
+    Its scores are trustworthy enough to ORDER a queue by.
+  * A local VLM second opinion is not. qwen2.5vl:7b invented platforms for 5 of
+    10 non-screenshots, so gating on model disagreement would have flooded this
+    UI with the 7B's own false positives. There is deliberately no second model
+    here.
+
+The throughput comes from grouping, not from clicking faster. Every screen
+holds images the classifier assigned the SAME label, ordered by score, so
+finding the wrong ones is a visual pop-out task rather than 100 separate
+decisions. Enter commits the screen.
+
+Nothing in the hot path touches the network. Decisions land in a local table
+immediately; pushing them to Ozone is a separate concern, so Ozone being slow
+or down never stalls review.
+
+    ~/.pyenv/versions/xblock/bin/python pipeline/sorter.py
+    # then open http://127.0.0.1:8081
+
+Runs on 8081 to stay clear of the dashboard on 8080, and is read-only with
+respect to everything the live worker uses.
+"""
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import sqlite3
+import sys
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+HERE = Path(__file__).parent
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parent / "processor"))
+
+from manifest import CLASSES, NEGATIVE, default_db, default_images  # noqa: E402
+
+PLATFORMS = [c for c in CLASSES if c != NEGATIVE]
+
+try:
+    from constants import threshold_for
+except Exception:                                            # pragma: no cover
+    def threshold_for(_label: str) -> float:
+        return 0.8
+
+SCHEMA = """
+-- One row per reviewed image. `proposed` keeps what the model said next to
+-- what the human decided, which is what makes this table training data rather
+-- than just an audit log.
+CREATE TABLE IF NOT EXISTS sorter_decisions (
+    cid        TEXT PRIMARY KEY,
+    proposed   TEXT NOT NULL,
+    decided    TEXT NOT NULL,
+    action     TEXT NOT NULL,       -- confirm | reject
+    score      REAL,
+    batch_id   TEXT NOT NULL,
+    decided_at TEXT NOT NULL,
+    synced_at  TEXT                 -- NULL until pushed to Ozone
+);
+CREATE INDEX IF NOT EXISTS sorter_batch ON sorter_decisions(batch_id);
+CREATE INDEX IF NOT EXISTS sorter_unsynced ON sorter_decisions(synced_at)
+    WHERE synced_at IS NULL;
+"""
+
+
+def connect(db_path: str) -> sqlite3.Connection:
+    db = sqlite3.connect(db_path, check_same_thread=False)
+    db.row_factory = sqlite3.Row
+    db.executescript(SCHEMA)
+    db.commit()
+    return db
+
+
+def proposed_for(all_scores: dict) -> tuple[list[str], float]:
+    """What the live worker would publish, and the score behind it."""
+    fired = [(c, all_scores.get(c, 0.0)) for c in PLATFORMS
+             if all_scores.get(c, 0.0) >= threshold_for(c)]
+    if not fired:
+        return [], float(all_scores.get(NEGATIVE, 0.0))
+    fired.sort(key=lambda kv: -kv[1])
+    return [c for c, _ in fired], float(fired[0][1])
+
+
+def group_key(labels: list[str]) -> str:
+    """Grids must be visually homogeneous, so the key is the exact label set."""
+    return "+".join(labels) if labels else "(no platform)"
+
+
+def build_app(db_path: str, images_root: Path, thumbs: Path):
+    from fastapi import FastAPI, HTTPException
+    from fastapi.responses import HTMLResponse, JSONResponse, Response
+
+    app = FastAPI(title="xblock sorter")
+    db = connect(db_path)
+    thumbs.mkdir(parents=True, exist_ok=True)
+
+    # Score rows are static for a review session, so the grouping is computed
+    # once rather than per request.
+    def load_pool() -> dict[str, list[dict]]:
+        pool: dict[str, list[dict]] = {}
+        rows = db.execute("""
+            SELECT m.image_cid AS cid, m.all_scores, i.path
+              FROM model_scores m
+              JOIN images i ON i.cid = m.image_cid
+        """).fetchall()
+        for r in rows:
+            try:
+                scores = json.loads(r["all_scores"])
+            except Exception:
+                continue
+            labels, score = proposed_for(scores)
+            pool.setdefault(group_key(labels), []).append(
+                {"cid": r["cid"], "path": r["path"],
+                 "labels": labels, "score": round(score, 4)})
+        for k in pool:
+            pool[k].sort(key=lambda d: -d["score"])
+        return pool
+
+    POOL = load_pool()
+    PATHS = {d["cid"]: d["path"] for v in POOL.values() for d in v}
+
+    def decided() -> set[str]:
+        return {r[0] for r in db.execute("SELECT cid FROM sorter_decisions")}
+
+    @app.get("/api/groups")
+    async def groups():
+        done = decided()
+        out = []
+        for k, items in POOL.items():
+            left = [d for d in items if d["cid"] not in done]
+            if left:
+                out.append({"group": k, "remaining": len(left),
+                            "top_score": left[0]["score"],
+                            "labels": left[0]["labels"]})
+        # Biggest groups first: that is where the bulk confirmations are.
+        out.sort(key=lambda g: -g["remaining"])
+        total = sum(len(v) for v in POOL.values())
+        return {"groups": out, "total": total, "decided": len(done),
+                "remaining": total - len(done)}
+
+    @app.get("/api/batch")
+    async def batch(group: str, size: int = 100):
+        items = POOL.get(group)
+        if items is None:
+            raise HTTPException(404, f"no such group: {group!r}")
+        done = decided()
+        left = [d for d in items if d["cid"] not in done][:size]
+        return {"group": group, "batch_id": uuid.uuid4().hex[:12],
+                "labels": left[0]["labels"] if left else [],
+                "items": left}
+
+    @app.get("/thumb/{cid}")
+    async def thumb(cid: str):
+        """Cached 360px JPEG. Grids of 100 originals would be ~10 MB a screen."""
+        if cid not in PATHS:
+            raise HTTPException(404, "unknown cid")
+        cached = thumbs / f"{cid}.jpg"
+        if not cached.exists():
+            from PIL import Image
+            src = Path(PATHS[cid])
+            if not src.is_absolute():
+                src = images_root / PATHS[cid]
+            if not src.is_file():
+                raise HTTPException(404, "image missing on disk")
+            try:
+                with Image.open(src) as im:
+                    im = im.convert("RGB")
+                    im.thumbnail((360, 360))
+                    buf = io.BytesIO()
+                    im.save(buf, "JPEG", quality=82)
+                cached.write_bytes(buf.getvalue())
+            except Exception as e:
+                raise HTTPException(500, f"thumbnail failed: {e}")
+        return Response(cached.read_bytes(), media_type="image/jpeg",
+                        headers={"Cache-Control": "public, max-age=86400"})
+
+    @app.post("/api/commit")
+    async def commit(payload: dict):
+        """Confirm a screen. `exceptions` are the tiles marked wrong.
+
+        Written in ONE transaction: a half-committed screen would be worse than
+        a rejected one, because the operator has already moved on.
+        """
+        batch_id = payload.get("batch_id") or uuid.uuid4().hex[:12]
+        labels = payload.get("labels") or []
+        cids = payload.get("cids") or []
+        exceptions = set(payload.get("exceptions") or [])
+        now = datetime.now(timezone.utc).isoformat()
+
+        scores = {d["cid"]: d["score"] for v in POOL.values() for d in v}
+        rows = []
+        for cid in cids:
+            is_exc = cid in exceptions
+            rows.append((cid, json.dumps(labels),
+                         json.dumps([] if is_exc else labels),
+                         "reject" if is_exc else "confirm",
+                         scores.get(cid), batch_id, now, None))
+        try:
+            db.executemany(
+                "INSERT OR REPLACE INTO sorter_decisions "
+                "(cid, proposed, decided, action, score, batch_id, decided_at, synced_at) "
+                "VALUES (?,?,?,?,?,?,?,?)", rows)
+            db.commit()
+        except Exception as e:
+            db.rollback()
+            raise HTTPException(500, f"commit failed, nothing written: {e}")
+        return {"batch_id": batch_id, "committed": len(rows),
+                "confirmed": len(rows) - len(exceptions),
+                "rejected": len(exceptions)}
+
+    @app.post("/api/undo")
+    async def undo(payload: dict):
+        """Drop a whole batch. Speed is only safe if undo is free."""
+        batch_id = payload.get("batch_id")
+        if not batch_id:
+            raise HTTPException(400, "batch_id required")
+        cur = db.execute("DELETE FROM sorter_decisions WHERE batch_id = ?",
+                         (batch_id,))
+        db.commit()
+        return {"batch_id": batch_id, "undone": cur.rowcount}
+
+    @app.get("/api/stats")
+    async def stats():
+        row = db.execute("""
+            SELECT COUNT(*) AS n,
+                   SUM(action = 'confirm') AS confirmed,
+                   SUM(action = 'reject')  AS rejected,
+                   SUM(synced_at IS NULL)  AS unsynced
+              FROM sorter_decisions""").fetchone()
+        total = sum(len(v) for v in POOL.values())
+        return {"total": total, "decided": row["n"] or 0,
+                "confirmed": row["confirmed"] or 0,
+                "rejected": row["rejected"] or 0,
+                "unsynced": row["unsynced"] or 0,
+                "remaining": total - (row["n"] or 0)}
+
+    @app.get("/api/export")
+    async def export():
+        """Decisions as training data: what the model said vs what you said."""
+        rows = [dict(r) for r in db.execute(
+            "SELECT cid, proposed, decided, action, score, decided_at "
+            "FROM sorter_decisions ORDER BY decided_at")]
+        for r in rows:
+            r["proposed"] = json.loads(r["proposed"])
+            r["decided"] = json.loads(r["decided"])
+        return JSONResponse(rows)
+
+    @app.get("/")
+    async def index():
+        return HTMLResponse(HTML)
+
+    return app
+
+
+HTML = r"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>xblock sorter</title>
+<style>
+  :root {
+    --bg: #11131a; --panel: #1a1d27; --line: #2c3040; --fg: #e8eaf0;
+    --dim: #9aa0b4; --ok: #3ddc84; --bad: #ff5a5a; --accent: #7aa2ff;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg);
+         font: 14px/1.4 ui-sans-serif, system-ui, -apple-system, sans-serif; }
+  header { position: sticky; top: 0; z-index: 10; background: var(--panel);
+           border-bottom: 1px solid var(--line); padding: 10px 14px;
+           display: flex; gap: 16px; align-items: center; flex-wrap: wrap; }
+  .pill { background: #232735; border: 1px solid var(--line); border-radius: 999px;
+          padding: 3px 10px; color: var(--dim); font-variant-numeric: tabular-nums; }
+  .pill b { color: var(--fg); }
+  h1 { font-size: 15px; margin: 0; font-weight: 650; letter-spacing: .2px; }
+  select, button { background: #232735; color: var(--fg); border: 1px solid var(--line);
+                   border-radius: 7px; padding: 6px 10px; font: inherit; cursor: pointer; }
+  button:hover, select:hover { border-color: var(--accent); }
+  #grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+          gap: 6px; padding: 10px; }
+  .tile { position: relative; aspect-ratio: 1; background: #0c0e13; border: 2px solid transparent;
+          border-radius: 8px; overflow: hidden; cursor: pointer; }
+  .tile img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .tile .sc { position: absolute; bottom: 0; left: 0; right: 0; font-size: 10px;
+              background: #000a; color: var(--dim); padding: 1px 4px;
+              font-variant-numeric: tabular-nums; }
+  .tile.marked { border-color: var(--bad); }
+  .tile.marked::after { content: "✕"; position: absolute; inset: 0; display: grid;
+                        place-items: center; font-size: 36px; color: var(--bad);
+                        background: #ff5a5a22; font-weight: 700; }
+  .tile.cursor { outline: 3px solid var(--accent); outline-offset: -3px; }
+  footer { position: sticky; bottom: 0; background: var(--panel);
+           border-top: 1px solid var(--line); padding: 8px 14px; color: var(--dim);
+           display: flex; gap: 14px; flex-wrap: wrap; align-items: center; }
+  kbd { background: #2b3040; border: 1px solid var(--line); border-bottom-width: 2px;
+        border-radius: 5px; padding: 1px 6px; color: var(--fg); font-size: 12px; }
+  #msg { color: var(--ok); }
+  #empty { padding: 40px 14px; color: var(--dim); }
+</style>
+</head>
+<body>
+<header>
+  <h1>xblock sorter</h1>
+  <select id="group"></select>
+  <span class="pill">screen <b id="n">0</b></span>
+  <span class="pill">marked <b id="marked">0</b></span>
+  <span class="pill">done <b id="done">0</b> / <b id="total">0</b></span>
+  <span class="pill"><b id="rate">0</b>/hr</span>
+  <span id="msg"></span>
+</header>
+
+<div id="grid"></div>
+<div id="empty" hidden>Nothing left in this group. Pick another above.</div>
+
+<footer>
+  <span><kbd>Enter</kbd> commit screen</span>
+  <span><kbd>click</kbd>/<kbd>Space</kbd> mark wrong</span>
+  <span><kbd>←→↑↓</kbd> move</span>
+  <span><kbd>A</kbd> mark all</span>
+  <span><kbd>D</kbd> clear marks</span>
+  <span><kbd>Z</kbd> undo last screen</span>
+  <span><kbd>N</kbd> skip screen</span>
+</footer>
+
+<script>
+const $ = s => document.querySelector(s);
+let state = { group: null, batch: null, items: [], marked: new Set(),
+              cursor: 0, lastBatch: null, cols: 1,
+              sessionStart: Date.now(), sessionCount: 0 };
+
+function say(t, bad) {
+  const m = $('#msg'); m.textContent = t;
+  m.style.color = bad ? 'var(--bad)' : 'var(--ok)';
+  clearTimeout(say._t); say._t = setTimeout(() => m.textContent = '', 2600);
+}
+
+async function loadGroups() {
+  const r = await fetch('/api/groups').then(r => r.json());
+  const sel = $('#group');
+  const keep = state.group;
+  sel.innerHTML = '';
+  for (const g of r.groups) {
+    const o = document.createElement('option');
+    o.value = g.group;
+    o.textContent = `${g.group}  (${g.remaining})`;
+    sel.appendChild(o);
+  }
+  $('#total').textContent = r.total;
+  $('#done').textContent = r.decided;
+  if (!r.groups.length) { $('#grid').innerHTML = ''; $('#empty').hidden = false; return; }
+  $('#empty').hidden = true;
+  state.group = (keep && r.groups.some(g => g.group === keep)) ? keep : r.groups[0].group;
+  sel.value = state.group;
+}
+
+async function loadBatch() {
+  if (!state.group) return;
+  const r = await fetch(`/api/batch?group=${encodeURIComponent(state.group)}&size=100`)
+                  .then(r => r.json());
+  state.batch = r.batch_id; state.items = r.items;
+  state.marked = new Set(); state.cursor = 0;
+  render();
+  if (!r.items.length) { await loadGroups(); if (state.items.length === 0) await loadBatch(); }
+}
+
+function render() {
+  const g = $('#grid');
+  g.innerHTML = '';
+  state.items.forEach((it, i) => {
+    const d = document.createElement('div');
+    d.className = 'tile' + (state.marked.has(it.cid) ? ' marked' : '')
+                          + (i === state.cursor ? ' cursor' : '');
+    // Eager for the first screenful, lazy after: the next rows load while the
+    // operator is still scanning the first, so there is never a visible wait.
+    d.innerHTML = `<img src="/thumb/${it.cid}" loading="${i < 24 ? 'eager' : 'lazy'}"
+                        decoding="async" alt="">
+                   <span class="sc">${it.score.toFixed(3)}</span>`;
+    d.onclick = () => { toggle(i); };
+    g.appendChild(d);
+  });
+  $('#n').textContent = state.items.length;
+  $('#marked').textContent = state.marked.size;
+  const el = Math.max(1, (Date.now() - state.sessionStart) / 3600000);
+  $('#rate').textContent = Math.round(state.sessionCount / el);
+  // Column count drives the up/down arrows.
+  const first = g.querySelector('.tile');
+  if (first) state.cols = Math.max(1, Math.round(g.clientWidth / first.offsetWidth));
+}
+
+function toggle(i) {
+  const it = state.items[i]; if (!it) return;
+  state.marked.has(it.cid) ? state.marked.delete(it.cid) : state.marked.add(it.cid);
+  state.cursor = i;
+  render();
+}
+
+function moveCursor(d) {
+  if (!state.items.length) return;
+  state.cursor = Math.max(0, Math.min(state.items.length - 1, state.cursor + d));
+  render();
+  document.querySelectorAll('.tile')[state.cursor]
+          ?.scrollIntoView({ block: 'nearest' });
+}
+
+async function commit() {
+  if (!state.items.length) return;
+  const body = { batch_id: state.batch, labels: state.items[0].labels,
+                 cids: state.items.map(i => i.cid), exceptions: [...state.marked] };
+  const r = await fetch('/api/commit', { method: 'POST',
+      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  if (!r.ok) { say('commit failed — nothing written', true); return; }
+  const j = await r.json();
+  state.lastBatch = j.batch_id;
+  state.sessionCount += j.committed;
+  say(`${j.confirmed} confirmed, ${j.rejected} rejected — Z to undo`);
+  await loadGroups();
+  await loadBatch();
+}
+
+async function undo() {
+  if (!state.lastBatch) { say('nothing to undo', true); return; }
+  const r = await fetch('/api/undo', { method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ batch_id: state.lastBatch }) }).then(r => r.json());
+  state.sessionCount = Math.max(0, state.sessionCount - r.undone);
+  say(`undid ${r.undone}`);
+  state.lastBatch = null;
+  await loadGroups();
+  await loadBatch();
+}
+
+addEventListener('keydown', e => {
+  if (e.target.tagName === 'SELECT') return;
+  const k = e.key.toLowerCase();
+  if (e.key === 'Enter') { e.preventDefault(); commit(); }
+  else if (e.key === ' ') { e.preventDefault(); toggle(state.cursor); }
+  else if (e.key === 'ArrowRight') { e.preventDefault(); moveCursor(1); }
+  else if (e.key === 'ArrowLeft')  { e.preventDefault(); moveCursor(-1); }
+  else if (e.key === 'ArrowDown')  { e.preventDefault(); moveCursor(state.cols); }
+  else if (e.key === 'ArrowUp')    { e.preventDefault(); moveCursor(-state.cols); }
+  else if (k === 'a') { state.items.forEach(i => state.marked.add(i.cid)); render(); }
+  else if (k === 'd') { state.marked.clear(); render(); }
+  else if (k === 'z') { undo(); }
+  else if (k === 'n') { loadBatch(); }
+});
+
+$('#group').onchange = e => { state.group = e.target.value; loadBatch(); };
+addEventListener('resize', render);
+
+(async () => { await loadGroups(); await loadBatch(); })();
+</script>
+</body>
+</html>
+"""
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--db", default=default_db())
+    p.add_argument("--images", default=default_images())
+    p.add_argument("--thumbs", default=None,
+                   help="thumbnail cache (default: <images>/../thumbs)")
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=8081,
+                   help="8080 is the dashboard")
+    args = p.parse_args()
+
+    images = Path(args.images)
+    thumbs = Path(args.thumbs) if args.thumbs else images.parent / "thumbs"
+
+    db = connect(args.db)
+    n = db.execute("SELECT COUNT(*) FROM model_scores").fetchone()[0]
+    if not n:
+        sys.exit("model_scores is empty -- run measure_gate.py first to score "
+                 "images, or there is nothing to review")
+    print(f"{n} scored images available")
+    print(f"thumbnails: {thumbs}")
+    print(f"open http://{args.host}:{args.port}")
+
+    import uvicorn
+    uvicorn.run(build_app(args.db, images, thumbs),
+                host=args.host, port=args.port, log_level="warning")
+
+
+if __name__ == "__main__":
+    main()

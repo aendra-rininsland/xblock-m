@@ -65,7 +65,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from adjudicate import MODEL, PLATFORMS, adjudicate  # noqa: E402
+from adjudicate import BACKEND, PLATFORMS, adjudicate, get_backend  # noqa: E402
 from manifest import connect, default_db, default_images  # noqa: E402
 
 # Sonnet 5.5, $/MTok. Used only for the estimate; verify against current
@@ -114,6 +114,10 @@ def main() -> None:
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--db", default=default_db())
     p.add_argument("--images", default=default_images())
+    p.add_argument("--backend", default=BACKEND,
+                   help="<kind>:<model>, e.g. ollama:qwen2.5vl:3b or "
+                        "anthropic:claude-sonnet-5-5. Keep the seed fixed "
+                        "so backends are scored on the identical sample")
     p.add_argument("--source", default="human",
                    choices=["human", "imagefolder-v1"],
                    help="which label source to measure against. Run both and "
@@ -138,24 +142,26 @@ def main() -> None:
     for label, n in counts.most_common():
         print(f"  {label:<14} {n}")
 
-    est = len(sample) * (EST_IN_TOK / 1e6 * PRICE_IN + EST_OUT_TOK / 1e6 * PRICE_OUT)
-    print(f"\nestimated cost: ~${est:.2f} at {MODEL} list rates "
-          f"(~{EST_IN_TOK} in / {EST_OUT_TOK} out per image)")
+    if args.backend.startswith("anthropic"):
+        est = len(sample) * (EST_IN_TOK / 1e6 * PRICE_IN + EST_OUT_TOK / 1e6 * PRICE_OUT)
+        print(f"\nestimated cost: ~${est:.2f} at {args.backend} list rates "
+              f"(~{EST_IN_TOK} in / {EST_OUT_TOK} out per image)")
+    else:
+        print(f"\nbackend: {args.backend} -- local, no per-call cost")
 
     if args.dry_run:
         print("\ndry run -- nothing called")
         return
 
-    if not (os.getenv("ANTHROPIC_API_KEY") or os.getenv("ANTHROPIC_AUTH_TOKEN")
+    if args.backend.startswith("anthropic") and not (
+            os.getenv("ANTHROPIC_API_KEY") or os.getenv("ANTHROPIC_AUTH_TOKEN")
             or Path.home().joinpath(".config/anthropic").is_dir()):
-        sys.exit("no Anthropic credentials found: set ANTHROPIC_API_KEY or run `ant auth login`")
+        sys.exit("no Anthropic credentials: set ANTHROPIC_API_KEY or run `ant auth login`")
 
     try:
-        import anthropic
-    except ImportError:
-        sys.exit("pip install anthropic")
-
-    client = anthropic.Anthropic()
+        client = get_backend(args.backend)
+    except Exception as exc:                                    # noqa: BLE001
+        sys.exit(f"could not start backend {args.backend!r}: {exc}")
 
     # confusion[true][predicted]; agreement by class; confidence buckets
     confusion: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
@@ -264,7 +270,7 @@ def main() -> None:
             print(f"  {f['cid'][:20]}  {f['error']}")
 
     Path(args.out).write_text(json.dumps(
-        {"model": MODEL, "source": args.source, "sample": len(sample),
+        {"model": args.backend, "source": args.source, "sample": len(sample),
          "scored": len(records), "seed": args.seed,
          "records": records, "failures": failures}, indent=2))
     print(f"\nwrote {args.out}")

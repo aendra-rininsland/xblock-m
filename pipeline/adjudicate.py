@@ -44,11 +44,25 @@ caller applies policy.
 from __future__ import annotations
 
 import base64
+import json
 import os
 from pathlib import Path
 from typing import Literal, Optional
 
 from pydantic import BaseModel, Field
+
+try:
+    from dotenv import load_dotenv
+    # Secrets live in processor/.env, which is gitignored, alongside
+    # BSKY_PASSWORD, HEALTHCHECKS_URL and the Redis connection string. Loading
+    # it here means COCORE_API_KEY is picked up the same way as the rest rather
+    # than needing a shell export -- an exported key leaks into the environment
+    # of every process started from that shell and is visible to anyone who can
+    # read /proc, which a 0600 file is not.
+    load_dotenv(Path(__file__).parent.parent / "processor" / ".env")
+    load_dotenv(Path(__file__).parent / ".env")          # pipeline-local override
+except ImportError:                                       # dotenv is optional
+    pass
 
 # The twelve model classes, plus the two answers the classifier cannot give.
 # `uncategorised` is a screenshot of something that is not a social platform
@@ -65,12 +79,27 @@ Platform = Literal[
     "uncategorised", "not-a-screenshot",
 ]
 
-MODEL = os.getenv("ADJUDICATOR_MODEL", "claude-sonnet-5-5")
+# Backend is "<kind>:<model>". Default is local, because these are images from
+# people's reports and appeals: a public post served from Bluesky's CDN is one
+# thing, and shipping the same image to a third party for moderation analysis
+# is another. Running on Love keeps it on hardware Aendra controls, and costs
+# nothing per call.
+#
+#   ollama:qwen2.5vl:3b        local, default
+#   anthropic:claude-sonnet-5-5  remote; the calibration baseline
+BACKEND = os.getenv("ADJUDICATOR_BACKEND", "ollama:qwen2.5vl:3b")
 
 # Classification is not a task that repays deep reasoning, and this runs over a
-# backlog of ~11,700. Raise it per-class only if calibration shows a class where
-# low effort actually loses accuracy.
+# backlog of ~11,700. Applies to the Anthropic backend only.
 EFFORT = os.getenv("ADJUDICATOR_EFFORT", "low")
+
+# Love's RTX 5060 Ti has 8 GB and the classifier worker holds ~2.8 GB of it
+# continuously, leaving about 5 GB. Keeping the VLM resident would put the two
+# in permanent contention over a card that is already the pipeline's
+# bottleneck; at roughly one queue item every 70 minutes there is no reason to.
+# "0" tells ollama to unload as soon as the call returns.
+OLLAMA_KEEP_ALIVE = os.getenv("OLLAMA_KEEP_ALIVE", "0")
+OLLAMA_HOST = os.getenv("OLLAMA_HOST", "http://127.0.0.1:11434")
 
 
 class PlatformCall(BaseModel):
@@ -175,16 +204,35 @@ Low confidence sends the case to a human, which is the right outcome; a \
 confident wrong answer gets acted on automatically."""
 
 
+def _media_type(raw: bytes, path: Path) -> str:
+    """Media type from the file's own magic bytes, not its name.
+
+    The extension lies. triage.py writes every CDN download to a .jpg path
+    regardless of what came back, so trusting the suffix sends a PNG or WebP
+    declared as image/jpeg and the API rejects it with a 400 -- which is a
+    wasted call that looks like an adjudicator failure rather than a bug here.
+    """
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if raw[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if raw[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "image/webp"
+    # Unknown: fall back to the extension, and let the API reject it loudly
+    # rather than guessing something that silently misrenders.
+    return {".png": "image/png", ".gif": "image/gif",
+            ".webp": "image/webp"}.get(path.suffix.lower(), "image/jpeg")
+
+
 def _image_block(path: Path) -> dict:
-    """Base64 image content block, media type from the extension."""
-    suffix = path.suffix.lower()
-    media_type = {
-        ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
-        ".png": "image/png", ".gif": "image/gif", ".webp": "image/webp",
-    }.get(suffix, "image/jpeg")
-    data = base64.standard_b64encode(path.read_bytes()).decode("utf-8")
+    """Base64 image content block."""
+    raw = path.read_bytes()
     return {"type": "image",
-            "source": {"type": "base64", "media_type": media_type, "data": data}}
+            "source": {"type": "base64",
+                       "media_type": _media_type(raw, path),
+                       "data": base64.standard_b64encode(raw).decode("utf-8")}}
 
 
 def _prompt(applied: list[str] | None, reports: list[str] | None,
@@ -228,7 +276,276 @@ def _prompt(applied: list[str] | None, reports: list[str] | None,
     return "\n\n".join(parts)
 
 
-def adjudicate(client, image_path: str | Path, *,
+class AnthropicBackend:
+    """Claude via the API. The calibration baseline, and the privacy cost.
+
+    Kept so local candidates can be scored against a known number on the same
+    sample rather than judged on impressions.
+    """
+
+    def __init__(self, model: str):
+        import anthropic
+        self.model = model
+        self.client = anthropic.Anthropic()
+
+    def judge(self, path: Path, user_text: str) -> Judgement:
+        response = self.client.messages.parse(
+            model=self.model,
+            max_tokens=1024,
+            system=SYSTEM,
+            output_config={"effort": EFFORT},
+            messages=[{"role": "user", "content": [
+                _image_block(path), {"type": "text", "text": user_text}]}],
+            output_format=Judgement,
+        )
+        if response.stop_reason == "refusal":
+            category = getattr(response.stop_details, "category", None)
+            raise ValueError(f"adjudicator refused (category={category})")
+        if response.parsed_output is None:
+            raise ValueError("adjudicator returned no parsable judgement")
+        return response.parsed_output
+
+
+class OllamaBackend:
+    """A local vision model served by ollama on Love.
+
+    Uses ollama's `format` parameter with the Judgement JSON schema, so the
+    model is constrained to the same closed shape the Anthropic backend
+    returns. That matters more here than there: a small model asked for free
+    text will happily invent a platform name, and the closed schema is what
+    stops report text widening the action space.
+
+    keep_alive=0 unloads the weights when the call returns, so the classifier
+    keeps its share of an 8 GB card.
+    """
+
+    # Judgement's real schema is a list of objects with a nested enum. Both
+    # Qwen2.5-VL sizes answer it with an empty list every time -- the shape
+    # defeats them before the task does. This flat form asks the same question
+    # with one level of nesting and a hard enum, which also stops the model
+    # inventing values: left to free text it answered "Bsky.social" and
+    # "Mastodon, specifically the instance bsky.social", neither of which is a
+    # class. Mapped back into a Judgement so callers see one type.
+    FLAT_SCHEMA = {
+        "type": "object",
+        "properties": {
+            "platform": {"type": "string", "enum": list(PLATFORMS)},
+            "second_platform": {"type": "string", "enum": [*PLATFORMS, "none"]},
+            "confidence": {"type": "number"},
+            "evidence": {"type": "string"},
+        },
+        "required": ["platform", "second_platform", "confidence", "evidence"],
+    }
+
+    def __init__(self, model: str, flat: bool | None = None):
+        import requests
+        self.model = model
+        self.session = requests.Session()
+        # Small models need the flat form; default on for anything local.
+        self.flat = os.getenv("OLLAMA_FLAT", "1") == "1" if flat is None else flat
+        self.schema = self.FLAT_SCHEMA if self.flat else Judgement.model_json_schema()
+
+    def _to_judgement(self, data: dict) -> Judgement:
+        """Map the flat answer onto the multi-label Judgement."""
+        conf = float(data.get("confidence", 0.0))
+        conf = min(max(conf, 0.0), 1.0)
+        evidence = str(data.get("evidence", ""))[:600]
+
+        calls, seen = [], set()
+        for key, scale in (("platform", 1.0), ("second_platform", 0.8)):
+            name = data.get(key)
+            if not name or name in ("none", "uncategorised", "not-a-screenshot"):
+                continue
+            if name in seen or name not in PLATFORMS:
+                continue
+            seen.add(name)
+            calls.append(PlatformCall(platform=name, confidence=conf * scale,
+                                      evidence=evidence))
+
+        primary = data.get("platform")
+        if calls:
+            nature = "platform-screenshot"
+        elif primary == "not-a-screenshot":
+            nature = "not-a-screenshot"
+        else:
+            nature = "other-screenshot"
+        return Judgement(platforms=calls, nature=nature)
+
+    def judge(self, path: Path, user_text: str) -> Judgement:
+        raw = path.read_bytes()
+        payload = {
+            "model": self.model,
+            "stream": False,
+            "format": self.schema,
+            "keep_alive": OLLAMA_KEEP_ALIVE,
+            "options": {
+                # Deterministic: the same image must score the same way across
+                # calibration runs, or comparisons between models measure noise.
+                "temperature": 0,
+                "num_predict": 1024,
+                # ollama defaults to a 4096-token context. A screenshot alone
+                # encodes to roughly 4,000-4,400 tokens, so the default rejects
+                # most images outright with a 400 -- and, worse, nearly fills
+                # the window on the ones it accepts, leaving the model almost
+                # no room for the prompt. Raising this was the difference
+                # between "the local model cannot do this" and a usable answer.
+                # It costs KV cache, which is why it is tunable: an 8 GB card
+                # already holding the classifier has little to spare.
+                "num_ctx": int(os.getenv("OLLAMA_NUM_CTX", "8192")),
+            },
+            "messages": [
+                {"role": "system", "content": SYSTEM},
+                {"role": "user", "content": user_text,
+                 "images": [base64.standard_b64encode(raw).decode("utf-8")]},
+            ],
+        }
+        resp = self.session.post(f"{OLLAMA_HOST}/api/chat", json=payload, timeout=600)
+        if resp.status_code != 200:
+            raise ValueError(f"ollama {resp.status_code}: {resp.text[:200]}")
+
+        content = resp.json().get("message", {}).get("content", "")
+        if not content.strip():
+            raise ValueError("ollama returned empty content")
+        try:
+            if self.flat:
+                return self._to_judgement(json.loads(content))
+            return Judgement.model_validate_json(content)
+        except Exception as exc:                            # noqa: BLE001
+            # Schema-constrained decoding still lets a small model emit
+            # something that parses as JSON but not as a Judgement. That is an
+            # unusable answer, so it raises and escalates rather than
+            # defaulting to an action.
+            raise ValueError(f"ollama answer did not fit the schema: "
+                             f"{type(exc).__name__}: {str(exc)[:160]}") from exc
+
+
+class CoCoreBackend(OllamaBackend):
+    """A model served over co/core's OpenAI-compatible API.
+
+    Inherits the flat-schema mapping from OllamaBackend: the same small-model
+    problem applies, and more so here, because co/core documents no
+    `response_format` or JSON-schema support at all -- only tool calling, and
+    only on models that flag it. So the shape is asked for in the prompt and
+    the answer is extracted and validated on this side. The closed-set check in
+    `adjudicate()` stays the real boundary either way.
+
+    PRO BONO is the endpoint, not a flag: POST /probono/chat/completions routes
+    only to providers electing to serve you free, and returns 503
+    `no_pro_bono_providers` when none do.
+
+    A NOTE ON WHAT THIS IS. The directory reports every provider serving this
+    model as `confidential: false`, with verifiedTier `best-effort` or
+    `hardware-attested`. Hardware attestation identifies the machine; it does
+    not keep the machine's owner from reading the request. These are personal
+    Macs. For images drawn from other people's reports and appeals that is a
+    weaker privacy position than a commercial API with terms, not a stronger
+    one -- worth deciding deliberately rather than inheriting from the phrase
+    "secure enclave".
+    """
+
+    JSON_INSTRUCTION = (
+        "\n\nAnswer with JSON only -- no prose, no code fence. Exactly this shape:\n"
+        '{"platform": "<one of: %s>", '
+        '"second_platform": "<another of those, or none>", '
+        '"confidence": <0 to 1>, "evidence": "<what you can see>"}'
+    )
+
+    def __init__(self, model: str):
+        import requests
+        self.model = model
+        self.session = requests.Session()
+        self.flat = True
+        self.schema = self.FLAT_SCHEMA
+        self.base = os.getenv("COCORE_BASE", "https://cocore.dev/api/v1")
+        self.path = os.getenv("COCORE_PATH", "/probono/chat/completions")
+        self.key = os.getenv("COCORE_API_KEY", "")
+        if not self.key:
+            raise ValueError("set COCORE_API_KEY")
+
+    def judge(self, path: Path, user_text: str) -> Judgement:
+        raw = path.read_bytes()
+        data_url = (f"data:{_media_type(raw, path)};base64,"
+                    f"{base64.standard_b64encode(raw).decode('utf-8')}")
+        if len(raw) > 20 * 1024 * 1024:                 # co/core's documented cap
+            raise ValueError(f"image is {len(raw)} bytes, over co/core's 20 MiB limit")
+
+        body = {
+            "model": self.model,
+            "max_tokens": 1024,
+            "temperature": 0,
+            # co/core DOES constrain decoding, contrary to what the comment on
+            # _extract_json used to claim -- it just insists on "json_schema"
+            # and rejects "json_object" with a 400. Constraining matters more
+            # for these models than for Sonnet: unconstrained, they wrap the
+            # object in prose or fences, and every such reply is a lost call.
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "judgement", "strict": True,
+                                "schema": self.schema},
+            },
+            "messages": [
+                {"role": "system", "content": SYSTEM},
+                {"role": "user", "content": [
+                    {"type": "text",
+                     "text": user_text + self.JSON_INSTRUCTION % ", ".join(PLATFORMS)},
+                    {"type": "image_url", "image_url": {"url": data_url}},
+                ]},
+            ],
+        }
+        resp = self.session.post(f"{self.base}{self.path}", json=body, timeout=600,
+                                 headers={"Authorization": f"Bearer {self.key}"})
+        if resp.status_code != 200:
+            # 503 no_pro_bono_providers and 404 model_not_found are the two to
+            # expect here, and they mean different things: nobody is offering
+            # free service right now, versus the model is not on the network.
+            raise ValueError(f"co/core {resp.status_code}: {resp.text[:240]}")
+
+        choices = resp.json().get("choices") or []
+        if not choices:
+            raise ValueError("co/core returned no choices")
+        content = (choices[0].get("message") or {}).get("content") or ""
+        return self._to_judgement(_extract_json(content))
+
+
+def _extract_json(text: str) -> dict:
+    """Pull the first JSON object out of a reply that may carry prose or fences.
+
+    Kept as a fallback even though co/core now decodes against a json_schema:
+    not every provider on the network honours it, and a provider that ignores
+    it fails the same way an unconstrained one does.
+    """
+    text = text.strip()
+    if "```" in text:
+        parts = text.split("```")
+        for part in parts:
+            part = part.removeprefix("json").strip()
+            if part.startswith("{"):
+                text = part
+                break
+    start, depth = text.find("{"), 0
+    if start < 0:
+        raise ValueError(f"no JSON object in reply: {text[:160]!r}")
+    for i, ch in enumerate(text[start:], start):
+        depth += (ch == "{") - (ch == "}")
+        if depth == 0:
+            return json.loads(text[start:i + 1])
+    raise ValueError(f"unterminated JSON in reply: {text[:160]!r}")
+
+
+def get_backend(spec: str | None = None):
+    """Build a backend from "<kind>:<model>"."""
+    spec = spec or BACKEND
+    kind, _, model = spec.partition(":")
+    if kind == "anthropic":
+        return AnthropicBackend(model or "claude-sonnet-5-5")
+    if kind == "ollama":
+        return OllamaBackend(model or "qwen2.5vl:3b")
+    if kind == "cocore":
+        return CoCoreBackend(model or "mlx-community/gemma-4-26B-A4B-it-4bit")
+    raise ValueError(f"unknown adjudicator backend: {spec!r}")
+
+
+def adjudicate(backend, image_path: str | Path, *,
                applied_labels: list[str] | None = None,
                report_texts: list[str] | None = None,
                report_count: int = 1,
@@ -243,30 +560,8 @@ def adjudicate(client, image_path: str | Path, *,
     if not path.is_file():
         raise FileNotFoundError(f"no image at {path}")
 
-    response = client.messages.parse(
-        model=MODEL,
-        max_tokens=1024,
-        system=SYSTEM,
-        output_config={"effort": EFFORT},
-        messages=[{
-            "role": "user",
-            "content": [
-                _image_block(path),
-                {"type": "text",
-                 "text": _prompt(applied_labels, report_texts, report_count, appealed)},
-            ],
-        }],
-        output_format=Judgement,
-    )
-
-    # Sonnet 5.5 can decline; stop_details is only populated for a refusal.
-    if response.stop_reason == "refusal":
-        category = getattr(response.stop_details, "category", None)
-        raise ValueError(f"adjudicator refused (category={category})")
-
-    judgement = response.parsed_output
-    if judgement is None:
-        raise ValueError("adjudicator returned no parsable judgement")
+    judgement = backend.judge(
+        path, _prompt(applied_labels, report_texts, report_count, appealed))
 
     # Belt and braces. Pydantic's Literal already constrains these, but the
     # closed-set check is the thing standing between report text and the action
