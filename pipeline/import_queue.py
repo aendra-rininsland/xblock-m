@@ -77,8 +77,8 @@ SELECT did,
 # and a retired value has no class to map to. Negating it needs the value
 # exactly as published, so the mapping never happens on this side.
 LABEL_SQL = """
-SELECT uri, val FROM (
-  SELECT uri, val, neg,
+SELECT uri, val, cid FROM (
+  SELECT uri, val, neg, cid,
          row_number() OVER (PARTITION BY uri, val
                             ORDER BY cts DESC, id DESC) AS rn
     FROM label
@@ -96,15 +96,26 @@ CREATE TABLE IF NOT EXISTS ozone_labels (
     cid        TEXT PRIMARY KEY,
     uri        TEXT NOT NULL,
     vals       TEXT NOT NULL,     -- JSON list of raw published label values
+    record_cid TEXT,              -- the POST's cid, for emitEvent's strongRef
     fetched_at TEXT NOT NULL
 );
 """
 
 
-def labels_for(url: str, uris: list[str]) -> dict[str, list[str]]:
-    """{subject uri: [currently applied label values]}."""
+def labels_for(url: str, uris: list[str]) -> dict[str, dict]:
+    """{subject uri: {"vals": [...], "record_cid": str|None}}.
+
+    record_cid matters as much as the labels. emitEvent's strongRef needs the
+    POST's cid, and the manifest only stores blob cids -- the first attempt
+    resolved it through com.atproto.repo.getRecord and every call failed with
+    XRPCNotSupported, because moderate.py's client sets an atproto_labeler
+    proxy header and Ozone does not implement repo methods.
+
+    Ozone already knows the cid it labelled, so taking it from the label row
+    removes the network call and the proxy problem together.
+    """
     import psycopg
-    out: dict[str, list[str]] = {}
+    out: dict[str, dict] = {}
     if not uris:
         return out
     with psycopg.connect(url, connect_timeout=15) as conn:
@@ -113,8 +124,11 @@ def labels_for(url: str, uris: list[str]) -> dict[str, list[str]]:
             # a needlessly large plan.
             for i in range(0, len(uris), 1000):
                 cur.execute(LABEL_SQL, {"uris": uris[i:i + 1000]})
-                for uri, val in cur:
-                    out.setdefault(uri, []).append(val)
+                for uri, val, cid in cur:
+                    e = out.setdefault(uri, {"vals": [], "record_cid": None})
+                    e["vals"].append(val)
+                    if cid and not e["record_cid"]:
+                        e["record_cid"] = cid
     return out
 
 
@@ -237,18 +251,29 @@ def main() -> None:
     # Record what Ozone currently has on each subject. This is what the sync
     # diffs the human's verdict against -- see LABEL_SCHEMA.
     db.executescript(LABEL_SCHEMA)
+    # CREATE TABLE IF NOT EXISTS will not add a column to a table that already
+    # exists, so migrate one written before record_cid was captured.
+    if "record_cid" not in {r[1] for r in db.execute(
+            "PRAGMA table_info(ozone_labels)")}:
+        db.execute("ALTER TABLE ozone_labels ADD COLUMN record_cid TEXT")
+        db.commit()
     uris = sorted({r["uri"] for r in wanted.values()})
     print(f"fetching current Ozone labels for {len(uris)} subjects")
     applied = labels_for(args.url, uris)
     now2 = datetime.now(timezone.utc).isoformat()
     db.executemany(
-        "INSERT OR REPLACE INTO ozone_labels (cid, uri, vals, fetched_at) "
-        "VALUES (?,?,?,?)",
-        [(cid, r["uri"], json.dumps(sorted(applied.get(r["uri"], []))), now2)
+        "INSERT OR REPLACE INTO ozone_labels "
+        "(cid, uri, vals, record_cid, fetched_at) VALUES (?,?,?,?,?)",
+        [(cid, r["uri"],
+          json.dumps(sorted(applied.get(r["uri"], {}).get("vals", []))),
+          applied.get(r["uri"], {}).get("record_cid"),
+          now2)
          for cid, r in wanted.items()])
     db.commit()
-    labelled = sum(1 for u in uris if applied.get(u))
+    labelled = sum(1 for u in uris if applied.get(u, {}).get("vals"))
+    with_cid = sum(1 for u in uris if applied.get(u, {}).get("record_cid"))
     print(f"  {labelled} of {len(uris)} subjects currently carry a label")
+    print(f"  {with_cid} have a record cid (no getRecord call needed at sync)")
     print("next: score_corpus.py --only-missing, then review in the sorter")
 
 

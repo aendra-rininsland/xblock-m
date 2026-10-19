@@ -81,9 +81,10 @@ def pending(db: sqlite3.Connection, limit: int | None) -> list[dict]:
     """Unsynced decisions, joined to the post they belong to."""
     q = """
         SELECT d.cid, d.proposed, d.decided, d.action, d.decided_at, d.applied,
-               i.did, i.rkey, i.post_uri
+               i.did, i.rkey, i.post_uri, o.record_cid
           FROM sorter_decisions d
           JOIN images i ON i.cid = d.cid
+          LEFT JOIN ozone_labels o ON o.cid = d.cid
          WHERE d.synced_at IS NULL
            AND d.action <> 'defer'
            AND i.post_uri IS NOT NULL AND i.post_uri != ''
@@ -123,6 +124,7 @@ def pending(db: sqlite3.Connection, limit: int | None) -> list[dict]:
         out.append({
             "cid": r["cid"], "did": r["did"], "rkey": r["rkey"],
             "uri": r["post_uri"], "basis": basis,
+            "record_cid": r["record_cid"] if "record_cid" in r.keys() else None,
             "create": want - have, "negate": have - want,
         })
     return out
@@ -146,7 +148,10 @@ def group_by_post(rows: list[dict]) -> dict[str, dict]:
     for r in rows:
         p = posts.setdefault(r["uri"], {
             "uri": r["uri"], "did": r["did"], "rkey": r["rkey"],
+            "record_cid": None,
             "create": set(), "negate": set(), "blobs": [], "cids": []})
+        if r.get("record_cid") and not p["record_cid"]:
+            p["record_cid"] = r["record_cid"]
         p["create"] |= r["create"]
         p["negate"] |= r["negate"]
         p["cids"].append(r["cid"])
@@ -241,7 +246,10 @@ async def run(args) -> None:
 
     ok = failed = 0
     for i, p in enumerate(changed.values(), 1):
-        post_cid = await resolve_cid(client, p["did"], p["rkey"])
+        # Ozone's own record cid, captured at import. Only fall back to the
+        # network when it is absent, which happens for a subject that carries
+        # no label at all -- and that has nothing to negate anyway.
+        post_cid = p.get("record_cid") or await resolve_cid(client, p["did"], p["rkey"])
         if not post_cid:
             failed += 1
             continue
