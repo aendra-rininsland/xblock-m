@@ -46,6 +46,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import time
 from pathlib import Path
 from typing import Literal, Optional
 
@@ -492,13 +493,51 @@ class CoCoreBackend(OllamaBackend):
                 ]},
             ],
         }
-        resp = self.session.post(f"{self.base}{self.path}", json=body, timeout=600,
-                                 headers={"Authorization": f"Bearer {self.key}"})
-        if resp.status_code != 200:
-            # 503 no_pro_bono_providers and 404 model_not_found are the two to
-            # expect here, and they mean different things: nobody is offering
-            # free service right now, versus the model is not on the network.
-            raise ValueError(f"co/core {resp.status_code}: {resp.text[:240]}")
+        # A single volunteer machine serves one request at a time, so a run of
+        # back-to-back calls gets 503 model_unavailable / 502 empty_completion
+        # for most of them even when the model is healthy -- the first probe
+        # calls succeed and then 20 of 22 fail. co/core says "Please retry" on
+        # exactly these, so treat them as backpressure rather than as results.
+        #
+        # Distinguish carefully: 404 model_not_found and 503
+        # no_pro_bono_providers mean nobody is serving at all, and retrying
+        # those just wastes the volunteer's time, so they fail immediately.
+        TRANSIENT = {429, 500, 502, 503, 504}
+        attempts = int(os.getenv("COCORE_RETRIES", "5"))
+        delay = float(os.getenv("COCORE_BACKOFF", "4"))
+        last = ""
+        for attempt in range(1, attempts + 1):
+            try:
+                resp = self.session.post(
+                    f"{self.base}{self.path}", json=body, timeout=600,
+                    headers={"Authorization": f"Bearer {self.key}"})
+            except Exception as exc:                 # connection reset mid-run
+                last = f"{type(exc).__name__}: {exc}"
+                if attempt == attempts:
+                    raise ValueError(f"co/core unreachable after {attempts}: {last}")
+                time.sleep(delay * attempt)
+                continue
+
+            if resp.status_code == 200:
+                break
+
+            last = f"{resp.status_code}: {resp.text[:240]}"
+            body_text = resp.text.lower()
+            permanent = ("no_pro_bono_providers" in body_text
+                         or "model_not_found" in body_text
+                         or "no connected" in body_text
+                         or "no_friends_for_model" in body_text)
+            if resp.status_code not in TRANSIENT or permanent or attempt == attempts:
+                raise ValueError(f"co/core {last}")
+
+            # Honour Retry-After when offered; otherwise back off linearly,
+            # which is gentler on one small machine than hammering it.
+            wait = resp.headers.get("Retry-After")
+            try:
+                sleep_for = float(wait) if wait else delay * attempt
+            except ValueError:
+                sleep_for = delay * attempt
+            time.sleep(sleep_for)
 
         choices = resp.json().get("choices") or []
         if not choices:
