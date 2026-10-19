@@ -63,7 +63,8 @@ CREATE TABLE IF NOT EXISTS sorter_decisions (
     score      REAL,
     batch_id   TEXT NOT NULL,
     decided_at TEXT NOT NULL,
-    synced_at  TEXT                 -- NULL until pushed to Ozone
+    synced_at  TEXT,                -- NULL until pushed to Ozone
+    sync_note  TEXT                 -- why, when it was settled without an emit
 );
 CREATE INDEX IF NOT EXISTS sorter_batch ON sorter_decisions(batch_id);
 CREATE INDEX IF NOT EXISTS sorter_unsynced ON sorter_decisions(synced_at)
