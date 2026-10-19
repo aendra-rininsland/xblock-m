@@ -283,9 +283,27 @@ def build_app(db_path: str, images_root: Path, thumbs: Path):
         rows = []
         for cid in cids:
             is_exc = cid in exceptions
-            rows.append((cid, json.dumps(labels),
-                         json.dumps([] if is_exc else labels),
-                         "reject" if is_exc else "confirm",
+            if not is_exc:
+                # Accept the proposal. In a "(no platform)" grid that means no
+                # label, which is how an appeal gets upheld.
+                decided, action = labels, "confirm"
+            elif labels:
+                # "This is not a <label>." Drop it.
+                decided, action = [], "reject"
+            else:
+                # Marked wrong in a grid proposing NOTHING: the operator is
+                # saying this one DOES belong to a platform, but the grid gives
+                # them no way to say which. Park it -- the sync skips action
+                # 'defer' entirely and leaves Ozone untouched.
+                #
+                # decided stays in model-class space like every other row.
+                # Putting the applied VALUES here instead would be a quiet type
+                # error: the sync maps decided through LABEL_VALUES, values map
+                # to nothing, and the negation would fire anyway -- clearing the
+                # very label the operator just said was correct.
+                decided, action = [], "defer"
+
+            rows.append((cid, json.dumps(labels), json.dumps(decided), action,
                          scores.get(cid), batch_id, now, None,
                          applied.get(cid)))
         try:

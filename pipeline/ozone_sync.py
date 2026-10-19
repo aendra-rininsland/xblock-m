@@ -85,6 +85,7 @@ def pending(db: sqlite3.Connection, limit: int | None) -> list[dict]:
           FROM sorter_decisions d
           JOIN images i ON i.cid = d.cid
          WHERE d.synced_at IS NULL
+           AND d.action <> 'defer'
            AND i.post_uri IS NOT NULL AND i.post_uri != ''
            AND i.did IS NOT NULL AND i.did != ''
            AND i.rkey IS NOT NULL AND i.rkey != ''
@@ -166,6 +167,14 @@ async def run(args) -> None:
     db = sqlite3.connect(args.db)
     db.row_factory = sqlite3.Row
     migrate(db)
+
+    deferred = db.execute(
+        "SELECT COUNT(*) FROM sorter_decisions "
+        "WHERE action = 'defer' AND synced_at IS NULL").fetchone()[0]
+    if deferred:
+        print(f"{deferred} decisions deferred (marked wrong in a grid that "
+              f"proposed no label, so the right label is not yet known)")
+        print("  skipped: Ozone is left exactly as it is for these")
 
     orphans = unsyncable(db)
     if orphans:
