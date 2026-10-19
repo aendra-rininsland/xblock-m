@@ -80,7 +80,7 @@ def unsyncable(db: sqlite3.Connection) -> list[str]:
 def pending(db: sqlite3.Connection, limit: int | None) -> list[dict]:
     """Unsynced decisions, joined to the post they belong to."""
     q = """
-        SELECT d.cid, d.proposed, d.decided, d.action, d.decided_at,
+        SELECT d.cid, d.proposed, d.decided, d.action, d.decided_at, d.applied,
                i.did, i.rkey, i.post_uri
           FROM sorter_decisions d
           JOIN images i ON i.cid = d.cid
@@ -92,34 +92,47 @@ def pending(db: sqlite3.Connection, limit: int | None) -> list[dict]:
     """
     if limit:
         q += f" LIMIT {int(limit)}"
+    from label_values import LABEL_VALUES
+
     out = []
     for r in db.execute(q):
         proposed = set(json.loads(r["proposed"]))
         decided = set(json.loads(r["decided"]))
+
+        # The verdict in published-value space, which is what Ozone speaks.
+        want = {LABEL_VALUES[c] for c in decided
+                if c in LABEL_VALUES and LABEL_VALUES[c]}
+
+        # What Ozone actually had when the decision was made. Falls back to the
+        # classifier's proposal only when the queue importer never recorded it
+        # -- diffing on the proposal is wrong for anything appealed, since the
+        # model may no longer predict the label being disputed.
+        raw = r["applied"] if "applied" in r.keys() else None
+        if raw is None:
+            have = {LABEL_VALUES[c] for c in proposed
+                    if c in LABEL_VALUES and LABEL_VALUES[c]}
+            basis = "proposal"
+        else:
+            have = set(json.loads(raw))
+            basis = "ozone"
+
         out.append({
             "cid": r["cid"], "did": r["did"], "rkey": r["rkey"],
-            "uri": r["post_uri"], "proposed": proposed, "decided": decided,
-            "create": decided - proposed, "negate": proposed - decided,
+            "uri": r["post_uri"], "basis": basis,
+            "create": want - have, "negate": have - want,
         })
     return out
 
 
-def to_values(labels: set[str]) -> list[str]:
-    """Model class names -> the label values actually published.
+def to_values(values: set[str]) -> list[str]:
+    """Already published-value space by the time it gets here.
 
-    A class with no published value, or one the serving side has never heard
-    of, is dropped rather than invented -- same rule moderate.py applies.
+    pending() maps the human's class names through LABEL_VALUES and reads
+    Ozone's own values raw, so this only orders and de-duplicates. Mapping
+    again here would drop retired values such as newsmedia-screenshot, which
+    are still applied to appealed posts and must stay negatable.
     """
-    from label_values import LABEL_VALUES
-    out = []
-    for name in sorted(labels):
-        if name not in LABEL_VALUES:
-            print(f"    ! class {name!r} is not in LABEL_VALUES; skipping")
-            continue
-        v = LABEL_VALUES[name]
-        if v is not None:
-            out.append(v)
-    return list(dict.fromkeys(out))
+    return sorted(dict.fromkeys(values))
 
 
 def group_by_post(rows: list[dict]) -> dict[str, dict]:

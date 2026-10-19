@@ -64,7 +64,16 @@ CREATE TABLE IF NOT EXISTS sorter_decisions (
     batch_id   TEXT NOT NULL,
     decided_at TEXT NOT NULL,
     synced_at  TEXT,                -- NULL until pushed to Ozone
-    sync_note  TEXT                 -- why, when it was settled without an emit
+    sync_note  TEXT,                -- why, when it was settled without an emit
+    applied    TEXT                 -- label values Ozone had when decided
+);
+-- Written by import_queue.py; declared here so the sorter runs against a
+-- manifest that has never had the queue imported.
+CREATE TABLE IF NOT EXISTS ozone_labels (
+    cid        TEXT PRIMARY KEY,
+    uri        TEXT NOT NULL,
+    vals       TEXT NOT NULL,
+    fetched_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS sorter_batch ON sorter_decisions(batch_id);
 CREATE INDEX IF NOT EXISTS sorter_unsynced ON sorter_decisions(synced_at)
@@ -76,6 +85,11 @@ def connect(db_path: str) -> sqlite3.Connection:
     db = sqlite3.connect(db_path, check_same_thread=False)
     db.row_factory = sqlite3.Row
     db.executescript(SCHEMA)
+    # Tables created before these columns existed.
+    cols = {r[1] for r in db.execute("PRAGMA table_info(sorter_decisions)")}
+    for name in ("sync_note", "applied"):
+        if name not in cols:
+            db.execute(f"ALTER TABLE sorter_decisions ADD COLUMN {name} TEXT")
     db.commit()
     return db
 
@@ -257,18 +271,29 @@ def build_app(db_path: str, images_root: Path, thumbs: Path):
 
         scores = {d["cid"]: d["score"]
                   for g in POOL.values() for v in g.values() for d in v}
+
+        # Snapshot what Ozone had at the moment of the decision. The sync diffs
+        # against THIS, not against the classifier's proposal: an appealed post
+        # whose label the model no longer predicts has proposed == [], so
+        # diffing on proposed would emit nothing and clear no appeal.
+        applied = dict(db.execute(
+            "SELECT cid, vals FROM ozone_labels WHERE cid IN (%s)"
+            % ",".join("?" * len(cids)), cids)) if cids else {}
+
         rows = []
         for cid in cids:
             is_exc = cid in exceptions
             rows.append((cid, json.dumps(labels),
                          json.dumps([] if is_exc else labels),
                          "reject" if is_exc else "confirm",
-                         scores.get(cid), batch_id, now, None))
+                         scores.get(cid), batch_id, now, None,
+                         applied.get(cid)))
         try:
             db.executemany(
                 "INSERT OR REPLACE INTO sorter_decisions "
-                "(cid, proposed, decided, action, score, batch_id, decided_at, synced_at) "
-                "VALUES (?,?,?,?,?,?,?,?)", rows)
+                "(cid, proposed, decided, action, score, batch_id, decided_at, "
+                " synced_at, applied) "
+                "VALUES (?,?,?,?,?,?,?,?,?)", rows)
             db.commit()
         except Exception as e:
             db.rollback()

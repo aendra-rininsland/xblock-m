@@ -68,6 +68,56 @@ SELECT did,
 """
 
 
+# What Ozone currently has on a subject. The label table is append-only and a
+# negation is another row, so "current" is the newest row per (uri, val) with
+# neg = false.
+#
+# Values are kept RAW, not mapped to model classes. Some live labels are
+# retired classes -- newsmedia-screenshot is still applied to appealed posts --
+# and a retired value has no class to map to. Negating it needs the value
+# exactly as published, so the mapping never happens on this side.
+LABEL_SQL = """
+SELECT uri, val FROM (
+  SELECT uri, val, neg,
+         row_number() OVER (PARTITION BY uri, val
+                            ORDER BY cts DESC, id DESC) AS rn
+    FROM label
+   WHERE uri = ANY(%(uris)s)
+) t
+WHERE rn = 1 AND neg = false
+"""
+
+LABEL_SCHEMA = """
+-- The labels Ozone currently has on the subject each image belongs to.
+-- Without this the sync has nothing to diff against: it would compare the
+-- human's verdict to the CLASSIFIER's proposal, and an appeal whose label the
+-- model no longer predicts would emit no negation at all -- clearing nothing.
+CREATE TABLE IF NOT EXISTS ozone_labels (
+    cid        TEXT PRIMARY KEY,
+    uri        TEXT NOT NULL,
+    vals       TEXT NOT NULL,     -- JSON list of raw published label values
+    fetched_at TEXT NOT NULL
+);
+"""
+
+
+def labels_for(url: str, uris: list[str]) -> dict[str, list[str]]:
+    """{subject uri: [currently applied label values]}."""
+    import psycopg
+    out: dict[str, list[str]] = {}
+    if not uris:
+        return out
+    with psycopg.connect(url, connect_timeout=15) as conn:
+        with conn.cursor() as cur:
+            # Batched: ANY() with several thousand uris in one statement makes
+            # a needlessly large plan.
+            for i in range(0, len(uris), 1000):
+                cur.execute(LABEL_SQL, {"uris": uris[i:i + 1000]})
+                for uri, val in cur:
+                    out.setdefault(uri, []).append(val)
+    return out
+
+
 def rows_from_ozone(url: str, limit: int) -> list[dict]:
     try:
         import psycopg
@@ -138,15 +188,15 @@ def main() -> None:
     if not args.apply:
         print("\ndry run -- nothing downloaded, nothing written. Use --apply.")
         return
-    if not new:
-        print("nothing to do")
-        return
 
     import requests
     session = requests.Session()
     images_root = Path(args.images)
     now = datetime.now(timezone.utc).isoformat()
 
+    # Labels are refreshed on every --apply even when no new image arrives:
+    # a moderator may have acted since the last run, and a stale `applied` set
+    # would make the sync negate a label that is already gone.
     ok = miss = 0
     t0 = time.time()
     for i, (cid, r) in enumerate(new.items(), 1):
@@ -183,6 +233,22 @@ def main() -> None:
     print()
     print(f"imported {ok}, {miss} not retrievable from the CDN "
           f"(deleted posts, or blobs the CDN never cached)")
+
+    # Record what Ozone currently has on each subject. This is what the sync
+    # diffs the human's verdict against -- see LABEL_SCHEMA.
+    db.executescript(LABEL_SCHEMA)
+    uris = sorted({r["uri"] for r in wanted.values()})
+    print(f"fetching current Ozone labels for {len(uris)} subjects")
+    applied = labels_for(args.url, uris)
+    now2 = datetime.now(timezone.utc).isoformat()
+    db.executemany(
+        "INSERT OR REPLACE INTO ozone_labels (cid, uri, vals, fetched_at) "
+        "VALUES (?,?,?,?)",
+        [(cid, r["uri"], json.dumps(sorted(applied.get(r["uri"], []))), now2)
+         for cid, r in wanted.items()])
+    db.commit()
+    labelled = sum(1 for u in uris if applied.get(u))
+    print(f"  {labelled} of {len(uris)} subjects currently carry a label")
     print("next: score_corpus.py --only-missing, then review in the sorter")
 
 
