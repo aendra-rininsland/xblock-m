@@ -183,6 +183,25 @@ def build_app(db_path: str, images_root: Path, thumbs: Path):
         return Response(cached.read_bytes(), media_type="image/jpeg",
                         headers={"Cache-Control": "public, max-age=86400"})
 
+    @app.get("/image/{cid}")
+    async def full_image(cid: str):
+        """The original, for the zoom modal.
+
+        Served straight from disk rather than through the thumbnail cache: the
+        whole point of zooming is to read text the 360px tile loses.
+        """
+        if cid not in PATHS:
+            raise HTTPException(404, "unknown cid")
+        src = Path(PATHS[cid])
+        if not src.is_absolute():
+            src = images_root / PATHS[cid]
+        if not src.is_file():
+            raise HTTPException(404, "image missing on disk")
+        kind = {".png": "image/png", ".gif": "image/gif",
+                ".webp": "image/webp"}.get(src.suffix.lower(), "image/jpeg")
+        return Response(src.read_bytes(), media_type=kind,
+                        headers={"Cache-Control": "public, max-age=86400"})
+
     @app.post("/api/commit")
     async def commit(payload: dict):
         """Confirm a screen. `exceptions` are the tiles marked wrong.
@@ -298,6 +317,19 @@ HTML = r"""<!doctype html>
                         place-items: center; font-size: 36px; color: var(--bad);
                         background: #ff5a5a22; font-weight: 700; }
   .tile.cursor { outline: 3px solid var(--accent); outline-offset: -3px; }
+  /* Zoom modal. The thumbnail is 360px and some screenshots are only legible
+     at full size, so the grid alone cannot settle every tile. */
+  #zoom { position: fixed; inset: 0; z-index: 50; display: none;
+          background: #000d; place-items: center; }
+  #zoom.open { display: grid; }
+  #zoom img { max-width: 94vw; max-height: 88vh; object-fit: contain;
+              border-radius: 8px; box-shadow: 0 10px 50px #000; }
+  #zoom .meta { position: fixed; top: 12px; left: 50%; transform: translateX(-50%);
+                background: var(--panel); border: 1px solid var(--line);
+                border-radius: 999px; padding: 5px 14px; color: var(--dim);
+                font-variant-numeric: tabular-nums; }
+  #zoom .meta b { color: var(--fg); }
+  #zoom .meta .mk { color: var(--bad); }
   footer { position: sticky; bottom: 0; background: var(--panel);
            border-top: 1px solid var(--line); padding: 8px 14px; color: var(--dim);
            display: flex; gap: 14px; flex-wrap: wrap; align-items: center; }
@@ -321,6 +353,11 @@ HTML = r"""<!doctype html>
 <div id="grid"></div>
 <div id="empty" hidden>Nothing left in this group. Pick another above.</div>
 
+<div id="zoom">
+  <div class="meta"><b id="zscore"></b> <span id="zmark"></span> &nbsp;right-click or <kbd>Esc</kbd> to close</div>
+  <img id="zimg" alt="">
+</div>
+
 <footer>
   <span><kbd>Enter</kbd> commit screen</span>
   <span><kbd>click</kbd>/<kbd>Space</kbd> mark wrong</span>
@@ -329,12 +366,13 @@ HTML = r"""<!doctype html>
   <span><kbd>D</kbd> clear marks</span>
   <span><kbd>Z</kbd> undo last screen</span>
   <span><kbd>N</kbd> skip screen</span>
+  <span><kbd>right-click</kbd> zoom / unzoom</span>
 </footer>
 
 <script>
 const $ = s => document.querySelector(s);
 let state = { group: null, batch: null, items: [], marked: new Set(),
-              cursor: 0, lastBatch: null, cols: 1,
+              cursor: 0, lastBatch: null, cols: 1, zoom: null,
               sessionStart: Date.now(), sessionCount: 0 };
 
 function say(t, bad) {
@@ -385,6 +423,9 @@ function render() {
                         decoding="async" alt="">
                    <span class="sc">${it.score.toFixed(3)}</span>`;
     d.onclick = () => { toggle(i); };
+    // Right-click zooms, and right-clicking again closes it. preventDefault
+    // stops the browser context menu, which would otherwise cover the image.
+    d.oncontextmenu = e => { e.preventDefault(); toggleZoom(i); };
     g.appendChild(d);
   });
   $('#n').textContent = state.items.length;
@@ -401,6 +442,32 @@ function toggle(i) {
   state.marked.has(it.cid) ? state.marked.delete(it.cid) : state.marked.add(it.cid);
   state.cursor = i;
   render();
+  if (state.zoom !== null) paintZoom();   // keep the modal's badge honest
+}
+
+function paintZoom() {
+  const it = state.items[state.zoom]; if (!it) return;
+  $('#zscore').textContent = it.score.toFixed(3);
+  $('#zmark').innerHTML = state.marked.has(it.cid)
+    ? '<span class="mk">marked wrong</span>' : '';
+}
+
+function toggleZoom(i) {
+  // Second right-click closes, whether or not it was the same tile.
+  if (state.zoom !== null) { closeZoom(); return; }
+  const it = state.items[i]; if (!it) return;
+  state.zoom = i;
+  state.cursor = i;
+  $('#zimg').src = `/image/${it.cid}`;
+  $('#zoom').classList.add('open');
+  paintZoom();
+  render();
+}
+
+function closeZoom() {
+  state.zoom = null;
+  $('#zoom').classList.remove('open');
+  $('#zimg').removeAttribute('src');   // stop a large decode we no longer need
 }
 
 function moveCursor(d) {
@@ -441,6 +508,17 @@ async function undo() {
 addEventListener('keydown', e => {
   if (e.target.tagName === 'SELECT') return;
   const k = e.key.toLowerCase();
+
+  // While zoomed, only close and mark are live. Enter is deliberately inert:
+  // committing a screen you cannot see would be the one unrecoverable-feeling
+  // mistake in an interface built for speed.
+  if (state.zoom !== null) {
+    e.preventDefault();
+    if (e.key === 'Escape') closeZoom();
+    else if (e.key === ' ') toggle(state.zoom);
+    return;
+  }
+
   if (e.key === 'Enter') { e.preventDefault(); commit(); }
   else if (e.key === ' ') { e.preventDefault(); toggle(state.cursor); }
   else if (e.key === 'ArrowRight') { e.preventDefault(); moveCursor(1); }
@@ -455,6 +533,11 @@ addEventListener('keydown', e => {
 
 $('#group').onchange = e => { state.group = e.target.value; loadBatch(); };
 addEventListener('resize', render);
+
+// The modal covers the grid, so the second right-click lands here rather than
+// on the tile. Left-click anywhere outside the image closes too.
+$('#zoom').oncontextmenu = e => { e.preventDefault(); closeZoom(); };
+$('#zoom').onclick = e => { if (e.target.id === 'zoom') closeZoom(); };
 
 (async () => { await loadGroups(); await loadBatch(); })();
 </script>
