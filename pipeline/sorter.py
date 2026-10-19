@@ -105,10 +105,17 @@ def build_app(db_path: str, images_root: Path, thumbs: Path):
 
     # Score rows are static for a review session, so the grouping is computed
     # once rather than per request.
-    def load_pool() -> dict[str, list[dict]]:
-        pool: dict[str, list[dict]] = {}
+    def load_pool() -> dict[str, dict[str, list[dict]]]:
+        """{bucket: {group: [items]}}.
+
+        Bucketed because the corpus and the live queue are different jobs.
+        ozone-reported and ozone-appeal are what somebody is waiting on;
+        random/imported are training images. Mixing them would bury a 4,000
+        item queue inside 6,000 images nobody reported.
+        """
+        pool: dict[str, dict[str, list[dict]]] = {}
         rows = db.execute("""
-            SELECT m.image_cid AS cid, m.all_scores, i.path
+            SELECT m.image_cid AS cid, m.all_scores, i.path, i.bucket
               FROM model_scores m
               JOIN images i ON i.cid = m.image_cid
         """).fetchall()
@@ -118,24 +125,51 @@ def build_app(db_path: str, images_root: Path, thumbs: Path):
             except Exception:
                 continue
             labels, score = proposed_for(scores)
-            pool.setdefault(group_key(labels), []).append(
-                {"cid": r["cid"], "path": r["path"],
-                 "labels": labels, "score": round(score, 4)})
-        for k in pool:
-            pool[k].sort(key=lambda d: -d["score"])
+            (pool.setdefault(r["bucket"] or "unknown", {})
+                 .setdefault(group_key(labels), [])
+                 .append({"cid": r["cid"], "path": r["path"],
+                          "labels": labels, "score": round(score, 4)}))
+        for b in pool:
+            for k in pool[b]:
+                pool[b][k].sort(key=lambda d: -d["score"])
         return pool
 
     POOL = load_pool()
-    PATHS = {d["cid"]: d["path"] for v in POOL.values() for d in v}
+    PATHS = {d["cid"]: d["path"]
+             for groups_ in POOL.values() for v in groups_.values() for d in v}
+
+    # Queue first: these are subjects somebody reported or appealed and is
+    # waiting on. The training buckets come after.
+    BUCKET_ORDER = ["ozone-appeal", "ozone-reported", "random", "imported"]
+
+    def bucket_rank(b: str) -> int:
+        return BUCKET_ORDER.index(b) if b in BUCKET_ORDER else len(BUCKET_ORDER)
 
     def decided() -> set[str]:
         return {r[0] for r in db.execute("SELECT cid FROM sorter_decisions")}
 
-    @app.get("/api/groups")
-    async def groups():
+    @app.get("/api/buckets")
+    async def buckets():
         done = decided()
         out = []
-        for k, items in POOL.items():
+        for b, groups_ in POOL.items():
+            left = sum(1 for v in groups_.values()
+                       for d in v if d["cid"] not in done)
+            total = sum(len(v) for v in groups_.values())
+            out.append({"bucket": b, "remaining": left, "total": total,
+                        "is_queue": b.startswith("ozone-")})
+        out.sort(key=lambda x: (bucket_rank(x["bucket"]), -x["remaining"]))
+        return {"buckets": out}
+
+    @app.get("/api/groups")
+    async def groups(bucket: str | None = None):
+        done = decided()
+        scope = POOL.get(bucket, {}) if bucket else {
+            k: v for g in POOL.values() for k, v in g.items()}
+        if bucket and bucket not in POOL:
+            raise HTTPException(404, f"no such bucket: {bucket!r}")
+        out = []
+        for k, items in scope.items():
             left = [d for d in items if d["cid"] not in done]
             if left:
                 out.append({"group": k, "remaining": len(left),
@@ -143,18 +177,24 @@ def build_app(db_path: str, images_root: Path, thumbs: Path):
                             "labels": left[0]["labels"]})
         # Biggest groups first: that is where the bulk confirmations are.
         out.sort(key=lambda g: -g["remaining"])
-        total = sum(len(v) for v in POOL.values())
-        return {"groups": out, "total": total, "decided": len(done),
-                "remaining": total - len(done)}
+        total = sum(len(v) for v in scope.values())
+        done_here = total - sum(g["remaining"] for g in out)
+        return {"bucket": bucket, "groups": out, "total": total,
+                "decided": done_here, "remaining": total - done_here}
 
     @app.get("/api/batch")
-    async def batch(group: str, size: int = 100):
-        items = POOL.get(group)
+    async def batch(group: str, bucket: str | None = None, size: int = 100):
+        if bucket:
+            items = POOL.get(bucket, {}).get(group)
+        else:
+            items = [d for g in POOL.values() for d in g.get(group, [])]
+            items = sorted(items, key=lambda d: -d["score"]) or None
         if items is None:
             raise HTTPException(404, f"no such group: {group!r}")
         done = decided()
         left = [d for d in items if d["cid"] not in done][:size]
-        return {"group": group, "batch_id": uuid.uuid4().hex[:12],
+        return {"group": group, "bucket": bucket,
+                "batch_id": uuid.uuid4().hex[:12],
                 "labels": left[0]["labels"] if left else [],
                 "items": left}
 
@@ -215,7 +255,8 @@ def build_app(db_path: str, images_root: Path, thumbs: Path):
         exceptions = set(payload.get("exceptions") or [])
         now = datetime.now(timezone.utc).isoformat()
 
-        scores = {d["cid"]: d["score"] for v in POOL.values() for d in v}
+        scores = {d["cid"]: d["score"]
+                  for g in POOL.values() for v in g.values() for d in v}
         rows = []
         for cid in cids:
             is_exc = cid in exceptions
@@ -255,7 +296,7 @@ def build_app(db_path: str, images_root: Path, thumbs: Path):
                    SUM(action = 'reject')  AS rejected,
                    SUM(synced_at IS NULL)  AS unsynced
               FROM sorter_decisions""").fetchone()
-        total = sum(len(v) for v in POOL.values())
+        total = sum(len(v) for g in POOL.values() for v in g.values())
         return {"total": total, "decided": row["n"] or 0,
                 "confirmed": row["confirmed"] or 0,
                 "rejected": row["rejected"] or 0,
@@ -342,6 +383,7 @@ HTML = r"""<!doctype html>
 <body>
 <header>
   <h1>xblock sorter</h1>
+  <select id="bucket" title="which queue"></select>
   <select id="group"></select>
   <span class="pill">screen <b id="n">0</b></span>
   <span class="pill">marked <b id="marked">0</b></span>
@@ -381,8 +423,27 @@ function say(t, bad) {
   clearTimeout(say._t); say._t = setTimeout(() => m.textContent = '', 2600);
 }
 
+async function loadBuckets() {
+  const r = await fetch('/api/buckets').then(r => r.json());
+  const sel = $('#bucket');
+  const keep = state.bucket;
+  sel.innerHTML = '';
+  for (const b of r.buckets) {
+    const o = document.createElement('option');
+    o.value = b.bucket;
+    // Mark the live queue, so it is obvious which of these someone is waiting on.
+    o.textContent = `${b.is_queue ? '● ' : ''}${b.bucket}  (${b.remaining})`;
+    sel.appendChild(o);
+  }
+  if (!r.buckets.length) return;
+  state.bucket = (keep && r.buckets.some(b => b.bucket === keep))
+                 ? keep : r.buckets[0].bucket;
+  sel.value = state.bucket;
+}
+
 async function loadGroups() {
-  const r = await fetch('/api/groups').then(r => r.json());
+  const r = await fetch('/api/groups?bucket=' + encodeURIComponent(state.bucket || ''))
+                  .then(r => r.json());
   const sel = $('#group');
   const keep = state.group;
   sel.innerHTML = '';
@@ -402,7 +463,8 @@ async function loadGroups() {
 
 async function loadBatch() {
   if (!state.group) return;
-  const r = await fetch(`/api/batch?group=${encodeURIComponent(state.group)}&size=100`)
+  const r = await fetch(`/api/batch?group=${encodeURIComponent(state.group)}`
+                      + `&bucket=${encodeURIComponent(state.bucket || '')}&size=100`)
                   .then(r => r.json());
   state.batch = r.batch_id; state.items = r.items;
   state.marked = new Set(); state.cursor = 0;
@@ -489,6 +551,7 @@ async function commit() {
   state.lastBatch = j.batch_id;
   state.sessionCount += j.committed;
   say(`${j.confirmed} confirmed, ${j.rejected} rejected — Z to undo`);
+  await loadBuckets();     // remaining counts move when a screen commits
   await loadGroups();
   await loadBatch();
 }
@@ -501,6 +564,7 @@ async function undo() {
   state.sessionCount = Math.max(0, state.sessionCount - r.undone);
   say(`undid ${r.undone}`);
   state.lastBatch = null;
+  await loadBuckets();     // remaining counts move when a screen commits
   await loadGroups();
   await loadBatch();
 }
@@ -532,6 +596,13 @@ addEventListener('keydown', e => {
 });
 
 $('#group').onchange = e => { state.group = e.target.value; loadBatch(); };
+$('#bucket').onchange = async e => {
+  state.bucket = e.target.value;
+  state.group = null;              // groups differ per bucket
+  await loadBuckets();     // remaining counts move when a screen commits
+  await loadGroups();
+  await loadBatch();
+};
 addEventListener('resize', render);
 
 // The modal covers the grid, so the second right-click lands here rather than
@@ -539,7 +610,7 @@ addEventListener('resize', render);
 $('#zoom').oncontextmenu = e => { e.preventDefault(); closeZoom(); };
 $('#zoom').onclick = e => { if (e.target.id === 'zoom') closeZoom(); };
 
-(async () => { await loadGroups(); await loadBatch(); })();
+(async () => { await loadBuckets(); await loadGroups(); await loadBatch(); })();
 </script>
 </body>
 </html>
