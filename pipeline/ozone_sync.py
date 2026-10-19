@@ -91,8 +91,11 @@ def pending(db: sqlite3.Connection, limit: int | None) -> list[dict]:
            AND i.rkey IS NOT NULL AND i.rkey != ''
          ORDER BY d.decided_at
     """
-    if limit:
-        q += f" LIMIT {int(limit)}"
+    # No LIMIT here on purpose. Limiting the DECISIONS read means a trial run
+    # spends its budget on whatever was decided first -- which was 100
+    # training-corpus confirmations carrying no labels, so a --limit 20 run
+    # emitted nothing at all. The cap belongs on events emitted, applied in
+    # run() once it is known which decisions actually need one.
     from label_values import LABEL_VALUES
 
     out = []
@@ -204,6 +207,13 @@ async def run(args) -> None:
     print(f"  {len(changed)} posts need an event")
     print(f"  {len(noop)} posts agree with what was already published "
           f"(marked synced, no emit)")
+
+    # Cap the events, not the decisions read.
+    if args.limit and len(changed) > args.limit:
+        keep = list(changed)[:args.limit]
+        print(f"  --limit {args.limit}: emitting the first {len(keep)} of "
+              f"{len(changed)}, rest stay queued")
+        changed = {u: changed[u] for u in keep}
 
     for p in list(changed.values())[:args.show]:
         print(f"    {p['uri']}")
