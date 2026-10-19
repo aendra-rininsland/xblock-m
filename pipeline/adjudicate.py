@@ -345,6 +345,11 @@ class OllamaBackend:
         # Small models need the flat form; default on for anything local.
         self.flat = os.getenv("OLLAMA_FLAT", "1") == "1" if flat is None else flat
         self.schema = self.FLAT_SCHEMA if self.flat else Judgement.model_json_schema()
+        # Merged over the defaults below. Exists so self-consistency sampling
+        # can raise temperature and vary the seed without a second copy of this
+        # request: at temperature 0 every sample is identical, which makes the
+        # disagreement rate trivially zero and measures nothing.
+        self.options_override: dict = {}
 
     def _to_judgement(self, data: dict) -> Judgement:
         """Map the flat answer onto the multi-label Judgement."""
@@ -400,6 +405,7 @@ class OllamaBackend:
                  "images": [base64.standard_b64encode(raw).decode("utf-8")]},
             ],
         }
+        payload["options"].update(self.options_override)
         resp = self.session.post(f"{OLLAMA_HOST}/api/chat", json=payload, timeout=600)
         if resp.status_code != 200:
             raise ValueError(f"ollama {resp.status_code}: {resp.text[:200]}")
