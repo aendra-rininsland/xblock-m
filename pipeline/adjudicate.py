@@ -577,6 +577,117 @@ def _extract_json(text: str) -> dict:
     raise ValueError(f"unterminated JSON in reply: {text[:160]!r}")
 
 
+class LogprobBackend:
+    """Read the answer from the model's token distribution, not from its prose.
+
+    This is the mechanism behind clef and openjev, applied to the 7B that
+    already runs on Love. Every failure so far came from asking a model to
+    introspect and write a confidence float: it emits two or three distinct
+    values uncorrelated with correctness. The distribution it is sampling FROM
+    is a different object, and ollama 0.40 exposes it via logprobs.
+
+    One multiple-choice question answered with a single letter, rather than
+    eleven yes/no questions. Three reasons:
+
+      * The image prefill dominates latency (~1.6s against ~0.05s for one
+        token), so eleven questions would mean eleven prefills per image.
+      * Platform names do not tokenise cleanly. "t" opens twitter, threads,
+        truthsocial and tumblr, so the first generated token would not
+        identify the answer.
+      * A single letter is exactly one token in every vocabulary worth using,
+        so the distribution over letters IS the distribution over classes.
+
+    The trade is that this gives a softmax over options rather than
+    independent per-class probabilities, so it is single-label where the swin
+    head is multi-label. Worth measuring before paying eleven prefills for the
+    multi-label version.
+    """
+
+    # Letters rather than digits: a digit can merge with surrounding tokens,
+    # and single capitals are reliably one token.
+    LETTERS = "ABCDEFGHIJKL"
+    OPTIONS = ["twitter", "bluesky", "threads", "discord", "facebook",
+               "instagram", "reddit", "truthsocial", "tumblr", "fediverse",
+               "ngl", "none"]
+
+    def __init__(self, model: str = "qwen2.5vl:7b"):
+        import requests
+        self.model = model
+        self.session = requests.Session()
+        self.threshold = float(os.getenv("LOGPROB_THRESHOLD", "0.5"))
+        self.debug = os.getenv("LOGPROB_DEBUG", "") == "1"
+
+    def _menu(self) -> str:
+        lines = [f"{self.LETTERS[i]} = {name}"
+                 for i, name in enumerate(self.OPTIONS)]
+        return ("Which platform is this screenshot taken from? "
+                "Answer with exactly one letter and nothing else.\n"
+                + "\n".join(lines))
+
+    def distribution(self, path: Path, user_text: str) -> dict[str, float]:
+        """{class: probability}, normalised over the options the model ranked."""
+        import math
+
+        raw = path.read_bytes()
+        payload = {
+            "model": self.model,
+            "stream": False,
+            "keep_alive": OLLAMA_KEEP_ALIVE,
+            "logprobs": True,
+            "top_logprobs": 20,          # 12 options, with room for noise
+            "options": {
+                "temperature": 0,        # the distribution is read, not sampled
+                "num_predict": 1,        # one letter is the whole answer
+                "num_ctx": int(os.getenv("OLLAMA_NUM_CTX", "8192")),
+            },
+            "messages": [
+                {"role": "system", "content": SYSTEM},
+                {"role": "user",
+                 "content": f"{user_text}\n\n{self._menu()}",
+                 "images": [base64.standard_b64encode(raw).decode("utf-8")]},
+            ],
+        }
+        resp = self.session.post(f"{OLLAMA_HOST}/api/chat", json=payload,
+                                 timeout=600)
+        if resp.status_code != 200:
+            raise ValueError(f"ollama {resp.status_code}: {resp.text[:200]}")
+
+        lp = (resp.json().get("logprobs") or [])
+        if not lp:
+            raise ValueError("ollama returned no logprobs; needs 0.40+")
+        tops = lp[0].get("top_logprobs") or []
+        if self.debug:
+            print([(t.get("token"), round(t.get("logprob", 0), 2)) for t in tops])
+
+        # Letters only, stripped of whitespace. Anything else the model ranked
+        # is not an answer to this question and is dropped before normalising.
+        raw_p: dict[str, float] = {}
+        for t in tops:
+            tok = str(t.get("token", "")).strip().upper()
+            if len(tok) == 1 and tok in self.LETTERS:
+                idx = self.LETTERS.index(tok)
+                if idx < len(self.OPTIONS):
+                    raw_p[self.OPTIONS[idx]] = (raw_p.get(self.OPTIONS[idx], 0.0)
+                                                + math.exp(t.get("logprob", -99)))
+        if not raw_p:
+            raise ValueError("no option letters in the top tokens; the model "
+                             "did not answer in the requested form")
+
+        total = sum(raw_p.values())
+        return {k: v / total for k, v in raw_p.items()}
+
+    def judge(self, path: Path, user_text: str) -> Judgement:
+        dist = self.distribution(path, user_text)
+        best = max(dist, key=dist.get)
+        p = dist[best]
+        if best == "none" or p < self.threshold:
+            return Judgement(platforms=[], nature="other-screenshot")
+        return Judgement(
+            platforms=[PlatformCall(platform=best, confidence=min(p, 1.0),
+                                    evidence=f"logprob p={p:.3f}")],
+            nature="platform-screenshot")
+
+
 class ClefBackend:
     """Cloudflare Workers AI `clef`: probabilities instead of self-report.
 
@@ -604,8 +715,12 @@ class ClefBackend:
     head produces, from a 27B vision model, for roughly $0.00026 an image.
     """
 
+    # The variant is chosen by the `model` field in the BODY; the path stays on
+    # the base route. clef-flash is 9B against clef's 27B and $0.038 per
+    # million input tokens against $0.24, which on the free tier's flat daily
+    # neuron budget is roughly six times as many images per day.
     ENDPOINT = ("https://api.cloudflare.com/client/v4/accounts/"
-                "{account}/ai/run/@cf/cloudflare/{model}")
+                "{account}/ai/run/@cf/cloudflare/clef")
 
     # What each platform looks like, so the question is answerable from the
     # image alone rather than from the label's name.
@@ -699,7 +814,7 @@ class ClefBackend:
             "questions": self._questions(),
         }
         resp = self.session.post(
-            self.ENDPOINT.format(account=self.account, model=self.model),
+            self.ENDPOINT.format(account=self.account),
             json=body, timeout=180,
             headers={"Authorization": f"Bearer {self.key}",
                      "Content-Type": "application/json"})
@@ -744,6 +859,8 @@ def get_backend(spec: str | None = None):
         return CoCoreBackend(model or "mlx-community/gemma-4-26B-A4B-it-4bit")
     if kind == "clef":
         return ClefBackend(model or "clef")
+    if kind == "logprob":
+        return LogprobBackend(model or "qwen2.5vl:7b")
     raise ValueError(f"unknown adjudicator backend: {spec!r}")
 
 
