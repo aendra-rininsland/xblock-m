@@ -34,7 +34,14 @@ MOD_TOOL = {
     "meta": {
         "isAutomated": True,
         "model": f"howdyaendra/{MODEL_NAME}",
-        "threshold": THRESHOLD,
+        # String, not the float. The atproto data model has no float type:
+        # Ozone validates modTool.meta against it and rejects 0.8 outright
+        # ("got 0.8 at $.modTool.meta.threshold"). The pre-October Ozone
+        # accepted it only because it did not validate this field, so this
+        # was always malformed -- it just never had anything to fail
+        # against. str() keeps the exact value; int(THRESHOLD * 100) would
+        # silently change what the number means to anything reading it.
+        "threshold": str(THRESHOLD),
     },
 }
 
