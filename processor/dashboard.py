@@ -15,7 +15,6 @@ from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 app = FastAPI(title="XBlock Dashboard")
 
 LOGS_DIR = Path(__file__).parent.parent / "logs"
-METRICS_FILE = LOGS_DIR / "metrics.jsonl"
 METRICS_DB = LOGS_DIR / "metrics.db"
 WORKER_LOG = LOGS_DIR / "worker.log"
 SUPERVISOR_CONF = Path(__file__).parent.parent / "supervisord.conf"

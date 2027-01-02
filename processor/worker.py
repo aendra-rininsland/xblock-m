@@ -8,7 +8,6 @@ import os
 import signal
 import sqlite3
 import time
-from concurrent.futures import ThreadPoolExecutor
 
 
 import aiohttp
@@ -23,6 +22,7 @@ from safetensors.torch import load_file
 from timm import create_model
 from constants import MAX_JOB_AGE_MS, THRESHOLD, threshold_for
 from preprocessing import IMG_SIZE, build_transform
+from metrics import MetricsWriter
 from moderate import auth_client, create_label
 
 load_dotenv()
@@ -31,7 +31,6 @@ load_dotenv()
 
 LOG_DIR = os.path.join(os.path.dirname(__file__), "..", "logs")
 os.makedirs(LOG_DIR, exist_ok=True)
-METRICS_FILE = os.path.join(LOG_DIR, "metrics.jsonl")
 
 logging.basicConfig(
     level=logging.INFO,
@@ -41,80 +40,7 @@ logger = logging.getLogger("xblock")
 
 
 METRICS_DB = os.path.join(LOG_DIR, "metrics.db")
-
-def _init_metrics_db() -> None:
-    conn = sqlite3.connect(METRICS_DB)
-    # WAL lets the dashboard read while the worker writes. Now that jobs complete
-    # orders of magnitude faster, the default rollback journal would make readers
-    # and the writer block each other ("database is locked").
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("""CREATE TABLE IF NOT EXISTS jobs (
-        ts REAL, images INTEGER, labels_applied INTEGER, duration REAL,
-        errors INTEGER DEFAULT 0
-    )""")
-    # Databases created before the errors column exist in the wild, and
-    # CREATE TABLE IF NOT EXISTS will not add it to them.
-    columns = {row[1] for row in conn.execute("PRAGMA table_info(jobs)")}
-    if "errors" not in columns:
-        conn.execute("ALTER TABLE jobs ADD COLUMN errors INTEGER DEFAULT 0")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_ts ON jobs(ts)")
-    conn.commit()
-    conn.close()
-
-_init_metrics_db()
-
-
-# Metrics are written by one background thread over one long-lived connection.
-#
-# This used to open, commit and close the database on the event loop for every
-# job. Closing the last connection to a WAL database checkpoints it, and each
-# commit fsyncs, so on a slow disk one row cost about 0.9s -- with every
-# download, inference result and label request frozen meanwhile. From
-# 19 December 2026 that capped throughput at ~8.5k jobs/hour and timed out more
-# than half of all label requests. Nothing here may block the loop again.
-#
-# synchronous=NORMAL skips the per-commit fsync. A power cut can lose the last
-# few rows of monitoring data but cannot corrupt the database.
-_metrics_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="metrics")
-_metrics_conn: sqlite3.Connection | None = None
-
-
-def _write_metric(ts: float, images: int, labels_applied: int, duration: float, errors: int) -> None:
-    """Runs only on the metrics thread, which owns _metrics_conn."""
-    global _metrics_conn
-    try:
-        # JSONL kept for compatibility/backup; SQLite is what the dashboard queries.
-        entry = json.dumps({"ts": ts, "images": images, "labels_applied": labels_applied,
-                            "duration": duration, "errors": errors})
-        with open(METRICS_FILE, "a") as f:
-            f.write(entry + "\n")
-    except Exception as e:
-        logger.warning("metrics jsonl write failed: %s", e)
-    try:
-        if _metrics_conn is None:
-            _metrics_conn = sqlite3.connect(METRICS_DB, timeout=5)
-            _metrics_conn.execute("PRAGMA synchronous=NORMAL")
-        # Named columns rather than positional, so a future migration cannot
-        # silently shift the values.
-        with _metrics_conn:
-            _metrics_conn.execute(
-                "INSERT INTO jobs (ts, images, labels_applied, duration, errors) VALUES (?,?,?,?,?)",
-                (ts, images, labels_applied, duration, errors),
-            )
-    except Exception as e:
-        logger.warning("metrics db write failed: %s", e)
-        # Reconnect on the next write rather than reuse a broken handle.
-        if _metrics_conn is not None:
-            try:
-                _metrics_conn.close()
-            except Exception:
-                pass
-            _metrics_conn = None
-
-
-def log_metric(images: int, labels_applied: int, duration: float, errors: int = 0) -> None:
-    """Queue one metrics row. Returns immediately; never blocks the event loop."""
-    _metrics_executor.submit(_write_metric, time.time(), images, labels_applied, duration, errors)
+metrics = MetricsWriter(METRICS_DB)
 
 
 # ── Pipeline DB ───────────────────────────────────────────────────────────────
@@ -403,7 +329,7 @@ async def process_request(job, token):
             logger.info("skipped %d stale jobs (oldest seen %.1fh) in the last %.0fs",
                         _stale_skipped, age_ms / 3_600_000, now_s - _stale_reported_at)
             # Heartbeat so watchdog.py sees the worker making progress.
-            log_metric(0, 0, 0.0, 0)
+            metrics.log(0, 0, 0.0, 0)
             _stale_skipped = 0
             _stale_reported_at = now_s
         return None
@@ -466,7 +392,7 @@ async def process_request(job, token):
 
     duration = time.time() - start_time
     total_images = sum(len(r["image_results"]) for r in results)
-    log_metric(total_images, labels_applied, duration, errors)
+    metrics.log(total_images, labels_applied, duration, errors)
     logger.info("job done images=%d labels=%d errors=%d duration=%.2fs",
                 total_images, labels_applied, errors, duration)
 
@@ -524,7 +450,7 @@ async def main():
     if _http_session and not _http_session.closed:
         await _http_session.close()
     # Flush queued metrics rows before exiting.
-    await asyncio.to_thread(_metrics_executor.shutdown, True)
+    await asyncio.to_thread(metrics.close)
     logger.info("Worker shut down cleanly.")
 
 
