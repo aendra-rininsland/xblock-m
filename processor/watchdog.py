@@ -50,6 +50,67 @@ STARTUP_GRACE            = 120   # grace period after a (re)start before idle ch
 FIREHOSE_STALE_THRESHOLD = 1800  # 30 min without a firehose enqueue → alert
 
 
+TUNNEL_PROGRAM = "xblock-redis-tunnel"
+TUNNEL_PORT    = int(os.getenv("TUNNEL_LOCAL_PORT", "6380"))
+
+
+def tunnel_listening(port: int = TUNNEL_PORT) -> bool:
+    """Is anything actually accepting on the tunnel's local port?
+
+    Checked instead of trusting supervisord's status, because the failure that
+    matters is a forward that is not carrying traffic. A connect is the only
+    thing that distinguishes a working tunnel from a process that merely
+    exists.
+    """
+    import socket
+    s = socket.socket()
+    s.settimeout(3)
+    try:
+        s.connect(("127.0.0.1", port))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def check_tunnel() -> str | None:
+    """Keep the Redis tunnel alive. Returns a message worth alerting on.
+
+    This is the gap that cost a day on 2026-10-24: ssh exited on a network
+    blip, supervisord exhausted startretries within minutes and marked the
+    program FATAL, and FATAL is never retried. The worker stayed healthy with
+    nothing to read, so the only visible symptom was throughput falling to
+    zero -- which this watchdog read as an idle worker and 'fixed' by
+    restarting a worker that was never broken, every minute, for 22 hours.
+    """
+    code, out = sctl("status", TUNNEL_PROGRAM)
+    state = out.split()[1] if len(out.split()) > 1 else "UNKNOWN"
+
+    if state == "STOPPED":
+        return None                      # stopped by hand; respect that
+
+    if state == "RUNNING" and tunnel_listening():
+        return None
+
+    if state == "RUNNING":
+        # Process alive but the forward is not carrying traffic.
+        logger.warning("Tunnel RUNNING but port %d is not accepting; "
+                       "restarting", TUNNEL_PORT)
+        sctl("restart", TUNNEL_PROGRAM)
+        return None
+
+    logger.warning("Tunnel is %s; starting it", state)
+    sctl("start", TUNNEL_PROGRAM)
+    time.sleep(8)
+    if tunnel_listening():
+        logger.info("Tunnel recovered")
+        return None
+    return (f"Redis tunnel is {state} and port {TUNNEL_PORT} is not "
+            f"listening. The worker has no queue to read, so throughput "
+            f"is zero until this is fixed.")
+
+
 def sctl(*args) -> tuple[int, str]:
     r = subprocess.run(
         [SUPERVISORCTL, "-c", SUPERVISOR_CONF, *args],
@@ -58,9 +119,11 @@ def sctl(*args) -> tuple[int, str]:
     return r.returncode, (r.stdout + r.stderr).strip()
 
 
-def worker_is_running() -> bool:
+def worker_status() -> str:
+    """Return the supervisord status word for xblock-worker: RUNNING, STOPPED, EXITED, etc."""
     _, out = sctl("status", "xblock-worker")
-    return "RUNNING" in out
+    parts = out.split()
+    return parts[1] if len(parts) >= 2 else "UNKNOWN"
 
 
 def restart_worker() -> None:
@@ -168,6 +231,7 @@ def main() -> None:
     consecutive_restarts = 0
     worker_alerted       = False
     firehose_alerted     = False
+    tunnel_alerted       = False
     worker_started_at    = time.time()
 
     while True:
@@ -175,10 +239,32 @@ def main() -> None:
         now = time.time()
         waiting, firehose_ts = redis_status()
 
+        # ── Tunnel health ─────────────────────────────────────────────────────
+        # Checked BEFORE the worker, because a dead tunnel makes a perfectly
+        # healthy worker look idle. On 2026-10-24 that misreading restarted the
+        # worker every minute for 22 hours while the real fault went unseen and
+        # unalerted. If the tunnel is down, the worker's idleness is explained
+        # and restarting it is noise.
+        tunnel_msg = check_tunnel()
+        if tunnel_msg:
+            if not tunnel_alerted:
+                logger.error(tunnel_msg)
+                alert("XBlock Tunnel Alert", tunnel_msg, tags="rotating_light")
+                tunnel_alerted = True
+            continue
+        if tunnel_alerted:
+            logger.info("Tunnel recovered.")
+            tunnel_alerted = False
+
         # ── Worker health ─────────────────────────────────────────────────────
 
-        if not worker_is_running():
-            logger.warning("Worker is not running, attempting restart...")
+        status = worker_status()
+        if status == "STOPPED":
+            # Manually stopped via supervisorctl — respect the operator's intent.
+            logger.info("Worker is STOPPED (manual), leaving it alone.")
+            continue
+        if status != "RUNNING":
+            logger.warning("Worker status is %s, attempting restart...", status)
             restart_worker()
             consecutive_restarts += 1
             worker_started_at = now

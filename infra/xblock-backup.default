@@ -1,0 +1,37 @@
+# Settings for /opt/xblock/pg-backup.sh. Sourced by the script.
+# cron passes no environment, which is why this file has to exist at all.
+#
+# NOTE the ${VAR:-value} form. It makes every line a DEFAULT rather than an
+# override, so the environment still wins:
+#
+#   LOCAL_DIR=/tmp/smoke DATABASES=ozone_news KEEP_LOCAL=99 \
+#       /opt/xblock/pg-backup.sh
+#
+# ...is a safe dry run against the small database. Plain assignments here would
+# silently clobber those, and an untestable backup script is how the September
+# outage got written.
+#
+# One catch: ${VAR:-value} substitutes when VAR is EMPTY as well as when it is
+# unset, so OFFSITE_MODE= on the command line does NOT disable the upload -- it
+# gets replaced by the default below. To run with no offsite step at all,
+# bypass this file entirely:
+#
+#   ENV_FILE=/dev/null LOCAL_DIR=/tmp/smoke DATABASES=ozone_news \
+#       KEEP_LOCAL=99 /opt/xblock/pg-backup.sh
+#
+# No credentials in this file. The R2 access keys live only in the rclone
+# config at /root/.config/rclone/rclone.conf, mode 0600.
+
+OFFSITE_MODE="${OFFSITE_MODE:-rclone}"
+REMOTE="${REMOTE:-r2:xblock-ozone-backups}"
+RCLONE_CONF="${RCLONE_CONF:-/root/.config/rclone/rclone.conf}"
+
+# R2 multipart requires equal-sized parts; ~43 parts for a 4 GB dump, which
+# keeps Class A operations inside the free tier.
+RCLONE_CHUNK="${RCLONE_CHUNK:-100M}"
+
+# A healthchecks.io (or similar) ping URL. While this is empty, a failed backup
+# is recorded ONLY in a log file on the box being backed up -- which is how the
+# September outage went unnoticed for twelve days, and how the missing offsite
+# copy went unnoticed for the ten weeks after that.
+PING_URL="${PING_URL:-}"

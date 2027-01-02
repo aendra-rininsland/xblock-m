@@ -39,10 +39,13 @@ services:
 
   ozone:
     container_name: ozone
-    # Digest of ghcr.io/bluesky-social/ozone:latest as running on 2026-09-02.
+    # Digest of ghcr.io/bluesky-social/ozone:latest, pulled 2026-11-25.
+    # Image itself was built 2026-10-24; carries 55 migrations (23 new here),
+    # including 20260928T000000000Z-inbox-appeal, which is what fixes appeals.
+    # Previous pin (rollback): sha256:4473001d2c22edef278a84a7714c93f52b4884669144bdcfef0f270befdd21d7
     # Multi-arch: this manifest list has an arm64 entry, which is what makes
     # the move to Ampere possible without a rebuild.
-    image: ghcr.io/bluesky-social/ozone@sha256:4473001d2c22edef278a84a7714c93f52b4884669144bdcfef0f270befdd21d7
+    image: ghcr.io/bluesky-social/ozone@sha256:4d88c2f12c0e48125411d1647c30a19a4211f89ee0e44f102cabb990829b3fc4
     network_mode: host
     restart: unless-stopped
     depends_on:
@@ -53,7 +56,7 @@ services:
 
   ozone_news:
     container_name: ozone_news
-    image: ghcr.io/bluesky-social/ozone@sha256:4473001d2c22edef278a84a7714c93f52b4884669144bdcfef0f270befdd21d7
+    image: ghcr.io/bluesky-social/ozone@sha256:4d88c2f12c0e48125411d1647c30a19a4211f89ee0e44f102cabb990829b3fc4
     network_mode: host
     restart: unless-stopped
     depends_on:
