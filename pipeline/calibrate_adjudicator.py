@@ -9,15 +9,16 @@ Every confidence threshold in the triage design is a guess until this has run.
 Worse, without it there is no way to tell a working adjudicator from a broken
 one: a broken one agrees with everything, closes the queue, and reports no
 errors. This produces the per-class accuracy the thresholds are set from, and
-it is also the go/no-go -- if Sonnet cannot beat the classifier on classes the
-classifier is bad at, the premise fails and nothing else should be built.
+it is also the go/no-go -- if the adjudicator cannot beat the classifier on
+classes the classifier is bad at, the premise fails and nothing else should be
+built.
 
 Ground truth
 ------------
 Labelled images from the manifest, ignoring the train/val/test split.
 
-The split exists to hold data back from the CLASSIFIER. Sonnet never saw any of
-it, so for measuring Sonnet the split is irrelevant -- and using only `test`
+The split exists to hold data back from the CLASSIFIER. The adjudicator was not
+trained on any of it, so here the split is irrelevant -- and using only `test`
 would be actively harmful: test holds 633 images with roughly 23 platform
 positives across all eleven classes (six twitter, four discord, one reddit),
 which cannot support a per-class number.
@@ -48,7 +49,7 @@ them would have cost most of the reddit data.
 Nothing here writes to Ozone, to the manifest, or anywhere else. It reads
 images and prints a table.
 
-    python calibrate_adjudicator.py --per-class 30 --dry-run   # cost estimate
+    python calibrate_adjudicator.py --per-class 30 --dry-run   # show the sample
     python calibrate_adjudicator.py --per-class 30
 """
 from __future__ import annotations
@@ -56,7 +57,6 @@ from __future__ import annotations
 import argparse
 import collections
 import json
-import os
 import random
 import sqlite3
 import sys
@@ -67,11 +67,6 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 from adjudicate import BACKEND, PLATFORMS, adjudicate, get_backend  # noqa: E402
 from manifest import connect, default_db, default_images  # noqa: E402
-
-# Sonnet 5.5, $/MTok. Used only for the estimate; verify against current
-# pricing before relying on a figure.
-PRICE_IN, PRICE_OUT = 2.00, 10.00
-EST_IN_TOK, EST_OUT_TOK = 2000, 250
 
 
 def ground_truth(db: sqlite3.Connection, source: str, per_class: int,
@@ -116,7 +111,7 @@ def main() -> None:
     p.add_argument("--images", default=default_images())
     p.add_argument("--backend", default=BACKEND,
                    help="<kind>:<model>, e.g. ollama:qwen2.5vl:3b or "
-                        "anthropic:claude-sonnet-5-5. Keep the seed fixed "
+                        "logprob:qwen2.5vl:7b. Keep the seed fixed "
                         "so backends are scored on the identical sample")
     p.add_argument("--source", default="human",
                    choices=["human", "imagefolder-v1"],
@@ -128,7 +123,7 @@ def main() -> None:
     p.add_argument("--seed", type=int, default=20261018,
                    help="fixed so re-runs are comparable")
     p.add_argument("--dry-run", action="store_true",
-                   help="show the sample and the cost estimate, call nothing")
+                   help="show the sample, call nothing")
     p.add_argument("--out", default="calibration.json")
     args = p.parse_args()
 
@@ -142,21 +137,11 @@ def main() -> None:
     for label, n in counts.most_common():
         print(f"  {label:<14} {n}")
 
-    if args.backend.startswith("anthropic"):
-        est = len(sample) * (EST_IN_TOK / 1e6 * PRICE_IN + EST_OUT_TOK / 1e6 * PRICE_OUT)
-        print(f"\nestimated cost: ~${est:.2f} at {args.backend} list rates "
-              f"(~{EST_IN_TOK} in / {EST_OUT_TOK} out per image)")
-    else:
-        print(f"\nbackend: {args.backend} -- local, no per-call cost")
+    print(f"\nbackend: {args.backend} (local)")
 
     if args.dry_run:
         print("\ndry run -- nothing called")
         return
-
-    if args.backend.startswith("anthropic") and not (
-            os.getenv("ANTHROPIC_API_KEY") or os.getenv("ANTHROPIC_AUTH_TOKEN")
-            or Path.home().joinpath(".config/anthropic").is_dir()):
-        sys.exit("no Anthropic credentials: set ANTHROPIC_API_KEY or run `ant auth login`")
 
     try:
         client = get_backend(args.backend)
