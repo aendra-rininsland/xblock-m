@@ -8,6 +8,7 @@ import os
 import signal
 import sqlite3
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 
 import aiohttp
@@ -63,25 +64,57 @@ def _init_metrics_db() -> None:
 _init_metrics_db()
 
 
-def log_metric(images: int, labels_applied: int, duration: float, errors: int = 0) -> None:
-    ts = time.time()
-    # JSONL kept for compatibility/backup; SQLite is what the dashboard queries.
-    entry = json.dumps({"ts": ts, "images": images, "labels_applied": labels_applied,
-                        "duration": duration, "errors": errors})
-    with open(METRICS_FILE, "a") as f:
-        f.write(entry + "\n")
+# Metrics are written by one background thread over one long-lived connection.
+#
+# This used to open, commit and close the database on the event loop for every
+# job. Closing the last connection to a WAL database checkpoints it, and each
+# commit fsyncs, so on a slow disk one row cost about 0.9s -- with every
+# download, inference result and label request frozen meanwhile. From
+# 19 December 2026 that capped throughput at ~8.5k jobs/hour and timed out more
+# than half of all label requests. Nothing here may block the loop again.
+#
+# synchronous=NORMAL skips the per-commit fsync. A power cut can lose the last
+# few rows of monitoring data but cannot corrupt the database.
+_metrics_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="metrics")
+_metrics_conn: sqlite3.Connection | None = None
+
+
+def _write_metric(ts: float, images: int, labels_applied: int, duration: float, errors: int) -> None:
+    """Runs only on the metrics thread, which owns _metrics_conn."""
+    global _metrics_conn
     try:
-        conn = sqlite3.connect(METRICS_DB, timeout=5)
+        # JSONL kept for compatibility/backup; SQLite is what the dashboard queries.
+        entry = json.dumps({"ts": ts, "images": images, "labels_applied": labels_applied,
+                            "duration": duration, "errors": errors})
+        with open(METRICS_FILE, "a") as f:
+            f.write(entry + "\n")
+    except Exception as e:
+        logger.warning("metrics jsonl write failed: %s", e)
+    try:
+        if _metrics_conn is None:
+            _metrics_conn = sqlite3.connect(METRICS_DB, timeout=5)
+            _metrics_conn.execute("PRAGMA synchronous=NORMAL")
         # Named columns rather than positional, so a future migration cannot
         # silently shift the values.
-        conn.execute(
-            "INSERT INTO jobs (ts, images, labels_applied, duration, errors) VALUES (?,?,?,?,?)",
-            (ts, images, labels_applied, duration, errors),
-        )
-        conn.commit()
-        conn.close()
+        with _metrics_conn:
+            _metrics_conn.execute(
+                "INSERT INTO jobs (ts, images, labels_applied, duration, errors) VALUES (?,?,?,?,?)",
+                (ts, images, labels_applied, duration, errors),
+            )
     except Exception as e:
         logger.warning("metrics db write failed: %s", e)
+        # Reconnect on the next write rather than reuse a broken handle.
+        if _metrics_conn is not None:
+            try:
+                _metrics_conn.close()
+            except Exception:
+                pass
+            _metrics_conn = None
+
+
+def log_metric(images: int, labels_applied: int, duration: float, errors: int = 0) -> None:
+    """Queue one metrics row. Returns immediately; never blocks the event loop."""
+    _metrics_executor.submit(_write_metric, time.time(), images, labels_applied, duration, errors)
 
 
 # ── Pipeline DB ───────────────────────────────────────────────────────────────
@@ -426,8 +459,10 @@ async def process_request(job, token):
         # result itself, so calling it once per matching label emitted the same
         # event several times over.
         if hits:
-            await create_label(result)
-            labels_applied += hits
+            # Count only what Ozone accepted, so a delivery failure shows up in
+            # the metrics instead of being recorded as a label.
+            if await create_label(result):
+                labels_applied += hits
 
     duration = time.time() - start_time
     total_images = sum(len(r["image_results"]) for r in results)
@@ -488,6 +523,8 @@ async def main():
             pass
     if _http_session and not _http_session.closed:
         await _http_session.close()
+    # Flush queued metrics rows before exiting.
+    await asyncio.to_thread(_metrics_executor.shutdown, True)
     logger.info("Worker shut down cleanly.")
 
 

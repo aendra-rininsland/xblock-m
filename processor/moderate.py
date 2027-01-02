@@ -4,7 +4,7 @@ import logging
 import os
 
 from atproto import AsyncClient
-from atproto_client.exceptions import BadRequestError, UnauthorizedError
+from atproto_client.exceptions import BadRequestError, NetworkError, UnauthorizedError
 from dotenv import load_dotenv
 
 from constants import THRESHOLD, threshold_for
@@ -118,20 +118,58 @@ async def _reauth_if_needed(exc: Exception) -> bool:
             return False
 
 
-async def create_label(result: dict) -> None:
-    try:
-        await _emit_label(result)
-    except Exception as e:
-        if await _reauth_if_needed(e):
-            try:
-                await _emit_label(result)
-            except Exception as retry_exc:
-                logger.error("create_label retry failed: %s", retry_exc)
-        else:
-            logger.error("create_label failed: %s", e)
+# Total tries per label, and the base of the exponential backoff between them.
+_EMIT_ATTEMPTS = 4
+_EMIT_RETRY_BASE = 1.0  # seconds
 
 
-async def _emit_label(result: dict) -> None:
+def _is_transient(exc: Exception) -> bool:
+    """Worth retrying: timeouts, dropped connections, rate limits and 5xx."""
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    if status is not None:
+        return status == 429 or status >= 500
+    return isinstance(exc, NetworkError)  # includes InvokeTimeoutError
+
+
+def _describe(exc: Exception) -> str:
+    # str() of an atproto timeout is empty, which is how these failures went
+    # unnoticed: the log line read "create_label failed: " and nothing else.
+    return f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+
+
+async def create_label(result: dict) -> bool:
+    """Publish a post's labels. Returns True only if Ozone accepted them.
+
+    Retrying after a timeout can repeat an event Ozone did receive. That is
+    harmless: label rows are unique on (src, uri, cid, val).
+    """
+    commit = result["commit"]
+    uri = f"at://{result['did']}/{commit.get('collection')}/{commit.get('rkey')}"
+    reauthed = False
+    for attempt in range(1, _EMIT_ATTEMPTS + 1):
+        try:
+            return await _emit_label(result)
+        except Exception as e:
+            last = attempt == _EMIT_ATTEMPTS
+            if not last and not reauthed and _is_auth_error(e):
+                reauthed = True
+                if await _reauth_if_needed(e):
+                    continue
+            elif not last and _is_transient(e):
+                wait = _EMIT_RETRY_BASE * 2 ** (attempt - 1)
+                logger.warning("create_label attempt %d failed for %s (%s), retrying in %.1fs",
+                               attempt, uri, _describe(e), wait)
+                await asyncio.sleep(wait)
+                continue
+            # The URI is logged so that a lost label can be found and replayed.
+            logger.error("create_label failed for %s after %d attempt(s): %s",
+                         uri, attempt, _describe(e))
+            return False
+    return False
+
+
+async def _emit_label(result: dict) -> bool:
+    """Send one label event. Returns False if there was nothing to publish."""
     commit = result["commit"]
     uri = f"at://{result['did']}/{commit['collection']}/{commit['rkey']}"
     cid = commit["cid"]
@@ -162,7 +200,7 @@ async def _emit_label(result: dict) -> None:
     blob_cids = list(dict.fromkeys(blob_cids))
 
     if not add_labels:
-        return
+        return False
 
     data = {
         "event": {
@@ -185,3 +223,4 @@ async def _emit_label(result: dict) -> None:
 
     logger.debug("Emitting labels %s for %s", add_labels, uri)
     await client.tools.ozone.moderation.emit_event(data=data)
+    return True
